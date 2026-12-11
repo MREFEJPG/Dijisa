@@ -1,0 +1,36 @@
+name: Dijisa APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Projeyi olustur ve APK derle
+        run: |
+          flutter create --org com.dijisa --project-name dijisa --platforms android build_app
+          cp main.dart build_app/lib/main.dart
+          cd build_app
+          flutter pub add shared_preferences http
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:label="[^"]*"|android:label="Dijisa"|' android/app/src/main/AndroidManifest.xml
+          flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dijisa-apk
+          path: build_app/build/app/outputs/flutter-apk/app-release.apk
