@@ -318,8 +318,214 @@ const _helpText = 'Şunları yapabilirim: alarm kurmak ("yarın 7 buçuğa alarm
     'görev eklemek ("akşam 6 için market görevi ekle"), not almak ("not al ekmek alınacak"), '
     'müzik uygulamasında çalmak ("Şah Şehin çalma listesini çal", "Tarkan çal"), YouTube ("YouTube\'da lofi müzik aç"), '
     'harita ("en yakın eczaneyi haritada göster"), uygulama açmak ("WhatsApp\'ı aç"), '
-    'internette aramak ("Google\'da hava durumu ara"), rehberden aramak ("annemi ara"), WhatsApp\'tan aramak ("WhatsApp\'tan annemi ara", "WhatsApp\'tan annemi görüntülü ara"), SMS (numarayla), '
-    'saati ve görevlerini söylemek.';
+    'internette aramak ("Google\'da hava durumu ara"), rehberden aramak ("annemi ara"), WhatsApp\'tan aramak ("WhatsApp\'tan annemi ara", "WhatsApp\'tan annemi görüntülü ara"), '
+    'istediğin uygulamadan mesaj yazmak ("WhatsApp\'tan anneme geliyorum diye yaz", "Telegram\'dan Ahmet\'e selam yaz", "anneme mesaj at geliyorum"), '
+    'telefondaki her uygulamayı açmak ("Instagram\'ı aç", "TikTok aç", "hesap makinesini aç"), '
+    'feneri açıp kapatmak, sesi açıp kısmak ("sesi aç", "sessize al"), şarjı söylemek ("şarj kaç"), '
+    'Wi-Fi / Bluetooth ayarını açmak, video çekmek, saati ve görevlerini söylemek. '
+    'Birden çok şeyi "ve" ile birlikte söyleyebilirsin: "feneri aç ve Şah Şehin çalma listesini çal".';
+
+// ---------- Birden çok komut ----------
+// "feneri aç ve müzik çal" gibi cümleleri parçalara ayırır. Her parçada bir komut fiili yoksa bölmez
+// (böylece "ekmek ve süt al diye yaz" gibi mesajlar bölünmez).
+const _cmdVerbs = {
+  'ara', 'arar', 'arasana', 'aç', 'açar', 'açsana', 'çal', 'çalar', 'çalsana', 'kapat', 'kapatır', 'kapatsana', 'kur',
+  'kurar', 'ekle', 'ekler', 'yaz', 'yazar', 'yazsana', 'gönder', 'at', 'atar', 'yolla', 'oynat', 'göster', 'hatırlat',
+  'başlat', 'kıs', 'arttır', 'artır', 'azalt', 'söyle', 'dinle', 'gir', 'al', 'kaç', 'çek', 'söndür', 'yükselt',
+};
+
+Map<String, dynamic> parseMulti(String cmd, Store s, DateTime now) {
+  final parts = cmd
+      .split(RegExp(r'\s+(?:ve sonra|sonra da|ardından|ve)\s+', caseSensitive: false))
+      .map((p) => p.trim())
+      .where((p) => p.isNotEmpty)
+      .toList();
+  bool hasVerb(String p) => _tokens(p).any(_cmdVerbs.contains);
+  if (parts.length < 2 || !parts.every(hasVerb)) return parseCommand(cmd, s, now);
+  final says = <String>[];
+  final actions = <Map<String, dynamic>>[];
+  for (final p in parts) {
+    final d = parseCommand(p, s, now);
+    says.add(d['say'].toString());
+    actions.addAll((d['actions'] as List).map((a) => Map<String, dynamic>.from(a as Map)));
+  }
+  return {'say': says.join(' '), 'actions': actions};
+}
+
+// ---------- Telefon işlemleri (fener, ses, şarj, ayarlar) ----------
+Map<String, dynamic>? _deviceCommand(List<String> tk, String j) {
+  Map<String, dynamic> r(String say, Map<String, dynamic> a) => {
+        'say': say,
+        'actions': [a]
+      };
+  final off = _has(tk, ['kapat', 'söndür']);
+  final open = _has(tk, ['aç']);
+  if (_has(tk, ['fener', 'flaş'])) {
+    return r(off ? 'Feneri kapatıyorum.' : 'Feneri açıyorum.', {'type': 'torch', 'on': !off});
+  }
+  if (tk.any({'ses', 'sesi', 'sesini', 'sesleri', 'sessize', 'sessiz'}.contains)) {
+    if (tk.contains('sessize') || tk.contains('sessiz') || off) return r('Sesi kapatıyorum.', {'type': 'volume', 'dir': 'mute'});
+    if (_has(tk, ['kıs', 'azalt', 'düşür', 'alçalt'])) return r('Sesi kısıyorum.', {'type': 'volume', 'dir': 'down'});
+    if (j.contains('en yüksek') || _has(tk, ['full', 'sonuna', 'fulle'])) {
+      return r('Sesi sonuna kadar açıyorum.', {'type': 'volume', 'dir': 'max'});
+    }
+    if (open || _has(tk, ['arttır', 'artır', 'yükselt'])) return r('Sesi açıyorum.', {'type': 'volume', 'dir': 'up'});
+  }
+  if (_has(tk, ['şarj', 'batarya']) || (tk.any({'pil', 'pilim', 'pili'}.contains))) {
+    if (!_has(tk, ['ara', 'aleti', 'cihazı'])) return r('Şarja bakıyorum.', {'type': 'battery'});
+  }
+  if (_has(tk, ['wifi', 'wi-fi', 'vayfay', 'kablosuz'])) {
+    return r('Wi-Fi ayarını açıyorum.', {'type': 'settings', 'page': 'wifi'});
+  }
+  if (_has(tk, ['bluetooth', 'blutut', 'bluetut', 'blutuz'])) {
+    return r('Bluetooth ayarını açıyorum.', {'type': 'settings', 'page': 'bluetooth'});
+  }
+  if (j.contains('mobil veri')) return r('Mobil veri ayarını açıyorum.', {'type': 'settings', 'page': 'internet'});
+  if (j.contains('uçak mod')) return r('Uçak modu ayarını açıyorum.', {'type': 'settings', 'page': 'airplane'});
+  if (_has(tk, ['parlaklı'])) return r('Ekran ayarını açıyorum.', {'type': 'settings', 'page': 'display'});
+  if (_has(tk, ['konum', 'gps']) && (open || off)) {
+    return r('Konum ayarını açıyorum.', {'type': 'settings', 'page': 'location'});
+  }
+  if (j.contains('video çek') || j.contains('video kayd')) return r('Video kamerasını açıyorum.', {'type': 'open_app', 'app': 'video'});
+  return null;
+}
+
+// ---------- Mesaj (SMS, WhatsApp, Telegram, Instagram...) ----------
+const _msgApps = <String, (String, String)>{
+  'whatsapp': ('whatsapp', 'WhatsApp'), 'vatsap': ('whatsapp', 'WhatsApp'), 'watsap': ('whatsapp', 'WhatsApp'),
+  'wats': ('whatsapp', 'WhatsApp'), 'wp': ('whatsapp', 'WhatsApp'),
+  'telegram': ('telegram', 'Telegram'), 'telgram': ('telegram', 'Telegram'),
+  'instagram': ('instagram', 'Instagram'), 'insta': ('instagram', 'Instagram'),
+  'messenger': ('messenger', 'Messenger'), 'mesencır': ('messenger', 'Messenger'), 'facebook': ('messenger', 'Messenger'),
+  'signal': ('signal', 'Signal'), 'discord': ('discord', 'Discord'), 'snapchat': ('snapchat', 'Snapchat'),
+  'snap': ('snapchat', 'Snapchat'), 'sms': ('sms', 'SMS'),
+  'gmail': ('email', 'E-posta'), 'mail': ('email', 'E-posta'), 'eposta': ('email', 'E-posta'), 'e-posta': ('email', 'E-posta'),
+};
+const _sharePkgs = {
+  'telegram': 'org.telegram.messenger', 'instagram': 'com.instagram.android', 'messenger': 'com.facebook.orca',
+  'signal': 'org.thoughtcrime.securesms', 'discord': 'com.discord', 'snapchat': 'com.snapchat.android',
+};
+const _msgVerbs = {
+  'yaz', 'yazar', 'yazsana', 'yazın', 'gönder', 'gönderir', 'göndersene', 'yolla', 'yollar', 'yollasana', 'at', 'atar',
+  'atsana', 'ilet', 'söyle', 'söylesene',
+};
+const _msgWords = {'mesaj', 'mesajı', 'mesajını', 'sms', 'smsi'};
+const _msgEdge = {..._msgVerbs, ..._msgWords, 'bir', 'lütfen', 'hadi', 'şu', 'şunu', 'olarak', 'diye', 'de', 'ki', 'bana', 'şöyle'};
+
+String _plainW(String w) => trLower(w).replaceAll(RegExp(r'[,!?;:.()"]'), '');
+String _baseW(String w) => _plainW(w).split(RegExp("['’`´]")).first;
+String _noAposW(String w) => _plainW(w).replaceAll(RegExp("['’`´]"), '');
+bool _looksDative(String raw) {
+  final p = _plainW(raw);
+  if (RegExp("['’`´](y|n)?[ae]\$").hasMatch(p)) return true;
+  final w = _noAposW(raw);
+  return w.length >= 4 && (w.endsWith('me') || w.endsWith('ma') || w.endsWith('ye') || w.endsWith('ya') ||
+      w.endsWith('e') || w.endsWith('a'));
+}
+
+Map<String, dynamic>? _messageCommand(String cmd, List<String> tk) {
+  final hasMsgWord = tk.any(_msgWords.contains);
+  final hasVerb = tk.any(_msgVerbs.contains);
+  final hasDiye = tk.contains('diye');
+  final words = cmd.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  final diye = words.indexWhere((w) => _noAposW(w) == 'diye');
+  final removed = <int>{};
+
+  // Uygulama ("WhatsApp'tan", "Telegram üzerinden"...)
+  (String, String)? app;
+  for (var i = 0; i < words.length; i++) {
+    if (diye >= 0 && i > diye) break;
+    final b = _baseW(words[i]);
+    String? k;
+    for (final key in _msgApps.keys) {
+      if (b.startsWith(key)) {
+        k = key;
+        break;
+      }
+    }
+    if (k == null) continue;
+    app = _msgApps[k];
+    removed.add(i);
+    if (i + 1 < words.length &&
+        {'üzerinden', 'ile', 'den', 'dan', 'tan', 'ten', 'uygulamasından'}.contains(_noAposW(words[i + 1]))) {
+      removed.add(i + 1);
+    }
+    break;
+  }
+  if (!(hasMsgWord || (hasVerb && (hasDiye || app != null)))) return null;
+  app ??= ('sms', 'SMS');
+
+  // Numara söylendiyse
+  String? number;
+  final numMatch = RegExp(r'\+?\d[\d ]{8,}\d').firstMatch(cmd);
+  if (numMatch != null) {
+    number = numMatch.group(0)!.replaceAll(' ', '');
+    for (var i = 0; i < words.length; i++) {
+      final w = _noAposW(words[i]);
+      if (RegExp(r'^\+?\d+$').hasMatch(w) || {'numarasına', 'numaraya', 'numarası', 'numara'}.contains(w)) removed.add(i);
+    }
+  }
+
+  // Alıcı: yönelme eki almış ilk sözcük ("anneme", "Ahmet'e", "Ali Yılmaz'a")
+  var recStart = -1, recEnd = -1;
+  if (number == null) {
+    for (var i = 0; i < words.length; i++) {
+      if (removed.contains(i)) continue;
+      final w = _noAposW(words[i]);
+      if (_msgEdge.contains(w) || _fillers.contains(w)) continue;
+      if (_looksDative(words[i])) {
+        recStart = recEnd = i;
+        final prev = i - 1;
+        if (prev >= 0 &&
+            !removed.contains(prev) &&
+            !_msgEdge.contains(_noAposW(words[prev])) &&
+            words[prev].isNotEmpty &&
+            words[prev][0] != words[prev][0].toLowerCase() &&
+            RegExp("['’`´]").hasMatch(words[i])) {
+          recStart = prev; // "Ali Yılmaz'a" gibi iki sözcüklü isim
+        }
+        break;
+      }
+    }
+  }
+  String? name;
+  if (recStart >= 0) {
+    name = [for (var i = recStart; i <= recEnd; i++) _noAposW(words[i])].join(' ');
+    for (var i = recStart; i <= recEnd; i++) {
+      removed.add(i);
+    }
+  }
+
+  // Mesajın metni
+  List<int> idx;
+  if (diye >= 0) {
+    final before = [for (var i = 0; i < diye; i++) if (!removed.contains(i)) i];
+    idx = recStart >= 0 && recStart < diye ? before.where((i) => i > recEnd).toList() : before;
+  } else {
+    idx = [for (var i = (recEnd >= 0 ? recEnd + 1 : 0); i < words.length; i++) if (!removed.contains(i)) i];
+    if (idx.every((i) => _msgEdge.contains(_noAposW(words[i]))) && recStart > 0) {
+      idx = [for (var i = 0; i < recStart; i++) if (!removed.contains(i)) i];
+    }
+  }
+  while (idx.isNotEmpty && _msgEdge.contains(_noAposW(words[idx.first]))) {
+    idx.removeAt(0);
+  }
+  while (idx.isNotEmpty && _msgEdge.contains(_noAposW(words[idx.last]))) {
+    idx.removeLast();
+  }
+  final text = trCap(idx.map((i) => words[i]).join(' ').replaceAll(RegExp(r'^[\s,:;\-]+|[\s,:;\-]+$'), ''));
+
+  Map<String, dynamic> r(String say, [List<Map<String, dynamic>> a = const []]) => {'say': say, 'actions': a};
+  if (text.isEmpty) return r('Ne yazayım? Örneğin "WhatsApp\'tan anneme geliyorum diye yaz" diyebilirsin.');
+  final needsRecipient = app.$1 == 'sms' || app.$1 == 'whatsapp';
+  if (needsRecipient && name == null && number == null) {
+    return r('Kime yazayım? Örneğin "${app.$2} ile anneme $text diye yaz" diyebilirsin.');
+  }
+  final who = name ?? number ?? '';
+  return r('${app.$2} ile ${who.isEmpty ? '' : '${trCap(who)} için '}mesaj hazırlıyorum: "$text"', [
+    {'type': 'send_msg', 'app': app.$1, 'appName': app.$2, 'name': name, 'number': number, 'text': text}
+  ]);
+}
 
 Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   Map<String, dynamic> r(String say, [List<Map<String, dynamic>> actions = const []]) =>
@@ -336,6 +542,14 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
     return r('Bugün ${longDate(now)} ${now.year}.');
   }
   if (j.contains('neler yapabilirsin') || j.contains('ne yapabilirsin') || tk.first == 'yardım') return r(_helpText);
+
+  // --- Mesaj (istenen uygulamadan) ---
+  final msg = _messageCommand(cmd, tk);
+  if (msg != null) return msg;
+
+  // --- Telefon işlemleri: fener, ses, şarj, Wi-Fi, Bluetooth, video ---
+  final dev = _deviceCommand(tk, j);
+  if (dev != null) return dev;
 
   final addWords = ['ekle', 'oluştur', 'kaydet', 'yaz', 'koy', 'gir'];
   final isTaskWord = _has(tk, ['görev', 'yapılacak']);
@@ -412,17 +626,6 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
     s.tasks.insert(0, task);
     s.save();
     return r('Görev eklendi: ${task.title}${due == null ? '' : ' (${fmt(due)})'}.');
-  }
-
-  // --- SMS ---
-  if (_has(tk, ['mesaj', 'sms'])) {
-    final n = _phone(tk);
-    if (n == null) return r('Rehberine erişemiyorum. Mesajı kime göndereyim? Numarayı söyle.');
-    const stop = {'mesaj', 'mesajı', 'sms', 'gönder', 'at', 'yaz', 'diye', 'numarasına', 'numaraya', 'de', 'ki', 'şu'};
-    final text = tk.where((w) => !stop.contains(w) && !_fillers.contains(w) && !RegExp(r'^\+?\d+$').hasMatch(w)).join(' ');
-    return r('Mesaj ekranını açıyorum, göndermek için onayla.', [
-      {'type': 'sms', 'number': n, 'text': text}
-    ]);
   }
 
   // --- Telefon araması ---
@@ -530,6 +733,21 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
     return r('${_appNames[app]} açılıyor.', [
       {'type': 'open_app', 'app': app}
     ]);
+  }
+
+  // --- Telefondaki herhangi bir uygulamayı adıyla açma ("TikTok aç", "hesap makinesini aç") ---
+  const openVerbs = {'aç', 'açar', 'açsana', 'açın', 'başlat', 'başlatır', 'gir', 'çalıştır'};
+  if (tk.any(openVerbs.contains)) {
+    const stop = {
+      'aç', 'açar', 'açsana', 'açın', 'başlat', 'başlatır', 'gir', 'çalıştır', 'uygulaması', 'uygulamasını', 'uygulamayı',
+      'uygulama', 'programı', 'programını', 'oyunu', 'oyununu', 'benim', 'için',
+    };
+    final name = tk.where((w) => !stop.contains(w) && !_fillers.contains(w)).join(' ').trim();
+    if (name.isNotEmpty) {
+      return r('${trCap(name)} açılıyor.', [
+        {'type': 'open_any', 'name': name}
+      ]);
+    }
   }
 
   // --- Sohbet kalıpları ---
@@ -806,8 +1024,13 @@ Future<void> showSettings(BuildContext context, Store store) {
 /// "ahmeti" -> ["ahmeti", "ahmet"], "ayşeyi" -> [..., "ayşe"] gibi ek almış isim biçimleri.
 List<String> _nameVariants(String w) {
   final out = {w};
-  for (final suf in ['yı', 'yi', 'yu', 'yü', 'nı', 'ni', 'nu', 'nü', 'ı', 'i', 'u', 'ü']) {
+  // "-i" (annemi, ahmeti) ve "-e" (anneme, ahmete) ekleri.
+  for (final suf in ['yı', 'yi', 'yu', 'yü', 'nı', 'ni', 'nu', 'nü', 'ya', 'ye', 'na', 'ne', 'ı', 'i', 'u', 'ü', 'a', 'e']) {
     if (w.length > suf.length + 2 && w.endsWith(suf)) out.add(w.substring(0, w.length - suf.length));
+  }
+  // "annem" -> "anne", "babam" -> "baba" (rehberde "Anne" diye kayıtlıysa)
+  for (final v in out.toList()) {
+    if (v.length > 4 && v.endsWith('m')) out.add(v.substring(0, v.length - 1));
   }
   return out.toList();
 }
@@ -904,10 +1127,146 @@ Future<bool> _dial(String number) async {
   return false;
 }
 
+/// Kişinin numarasını rehberden bulur: (numara, görünen ad) ya da hata mesajı.
+Future<(String?, String?, String?)> _lookupNumber(String name) async {
+  final st = await fc.FlutterContacts.permissions.request(fc.PermissionType.read);
+  if (st != fc.PermissionStatus.granted) {
+    return (null, null, 'Rehbere erişim izni verilmedi. Telefon ayarlarından Dijisa için Kişiler iznini açabilirsin.');
+  }
+  final contacts = await fc.FlutterContacts.getAll(properties: {fc.ContactProperty.name, fc.ContactProperty.phone});
+  final c = _bestContact(contacts, name);
+  if (c == null) return (null, null, 'Rehberinde "${trCap(name)}" adında birini bulamadım.');
+  return ('${c.phones.first.number}'.replaceAll(RegExp(r'[^0-9+]'), ''), c.displayName ?? trCap(name), null);
+}
+
+/// Mesajı istenen uygulamada hazırlar. Android ve WhatsApp, başka bir uygulamanın "Gönder"e
+/// kendiliğinden basmasına izin vermez; mesaj yazılı gelir, kullanıcı ➤ tuşuna basar.
+Future<String?> _sendMsg(Map<String, dynamic> a) async {
+  final app = a['app'].toString();
+  final appName = a['appName'].toString();
+  final text = a['text'].toString();
+  var number = a['number'] as String?;
+  final name = a['name'] as String?;
+  var who = name == null ? (number ?? '') : trCap(name);
+  await Clipboard.setData(ClipboardData(text: text));
+
+  if (app == 'sms' || app == 'whatsapp') {
+    if (number == null && name != null) {
+      final (n, dn, err) = await _lookupNumber(name);
+      if (err != null) return err;
+      number = n;
+      who = dn ?? who;
+    }
+    if (number == null || number.isEmpty) return 'Kime yazayım?';
+    if (app == 'sms') {
+      await launchUrl(Uri.parse('sms:$number?body=${Uri.encodeComponent(text)}'));
+      return 'INFO:$who için SMS hazır: "$text". Göndermek için ➤ tuşuna bas.';
+    }
+    var n = number.replaceAll(RegExp(r'[^0-9]'), '');
+    if (n.startsWith('0')) {
+      n = '90${n.substring(1)}';
+    } else if (n.length == 10) {
+      n = '90$n';
+    }
+    await launchUrl(Uri.parse('https://wa.me/$n?text=${Uri.encodeComponent(text)}'), mode: LaunchMode.externalApplication);
+    return 'INFO:WhatsApp\'ta $who için mesaj hazır: "$text". Göndermek için ➤ tuşuna bas.';
+  }
+  if (app == 'email') {
+    await launchUrl(Uri.parse('mailto:?body=${Uri.encodeComponent(text)}'));
+    return 'INFO:E-posta hazır: "$text". Alıcıyı seçip gönder.';
+  }
+  final pkg = _sharePkgs[app];
+  var ok = false;
+  if (pkg != null) {
+    try {
+      ok = await _waChannel.invokeMethod<bool>('share', {'pkg': pkg, 'text': text}) == true;
+    } catch (_) {}
+  }
+  if (!ok) return '$appName telefonunda yüklü değil.';
+  return 'INFO:$appName açıldı, mesaj hazır: "$text". ${who.isEmpty ? 'Kişiyi' : '$who kişisini'} seçip gönder. '
+      '(Mesaj panoya da kopyalandı, gerekirse yapıştırabilirsin.)';
+}
+
+// Telefonda yoksa internetten açılabilecek uygulamalar.
+const _webApps = {
+  'instagram': 'https://www.instagram.com', 'tiktok': 'https://www.tiktok.com', 'facebook': 'https://www.facebook.com',
+  'twitter': 'https://x.com', 'x': 'https://x.com', 'youtube': 'https://www.youtube.com', 'netflix': 'https://www.netflix.com',
+  'snapchat': 'https://www.snapchat.com', 'pinterest': 'https://www.pinterest.com', 'twitch': 'https://www.twitch.tv',
+};
+const _appAliases = {
+  'insta': 'instagram', 'yutup': 'youtube', 'yutub': 'youtube', 'vatsap': 'whatsapp', 'watsap': 'whatsapp',
+  'face': 'facebook', 'feysbuk': 'facebook', 'tik tok': 'tiktok', 'tiktokı': 'tiktok', 'tvitır': 'twitter',
+  'rehber': 'kişiler', 'rehberi': 'kişiler', 'market': 'play store', 'play market': 'play store',
+  'mesajlar': 'mesajlar', 'galeriyi': 'galeri', 'fotoğraflar': 'galeri',
+};
+
+/// Telefondaki uygulamayı adıyla bulup açar ("tiktok", "hesap makinesini", "instagramı").
+Future<String?> _openAnyApp(String spoken) async {
+  String norm(String s) => trLower(s).replaceAll(RegExp(r'[^a-z0-9çğıöşü]'), '');
+  final words = trLower(spoken).split(' ').where((w) => w.isNotEmpty).toList();
+  if (words.isEmpty) return 'Hangi uygulamayı açayım?';
+  final last = words.removeLast();
+  final lastForms = <String>{last};
+  for (final suf in ['nı', 'ni', 'nu', 'nü', 'yı', 'yi', 'yu', 'yü', 'ya', 'ye', 'na', 'ne', 'ı', 'i', 'u', 'ü', 'a', 'e']) {
+    if (last.length > suf.length + 2 && last.endsWith(suf)) lastForms.add(last.substring(0, last.length - suf.length));
+  }
+  final variants = <String>[];
+  for (final f in lastForms) {
+    final full = [...words, f].join(' ');
+    variants.add(norm(_appAliases[full] ?? full));
+    if (_appAliases[f] != null) variants.add(norm(_appAliases[f]!));
+  }
+
+  final apps = await _installedApps();
+  (String, String)? hit;
+  for (final mode in [0, 1, 2]) {
+    for (final v in variants) {
+      if (v.length < 2) continue;
+      for (final a in apps) {
+        final l = norm(a.$2);
+        if ((mode == 0 && l == v) || (mode == 1 && l.startsWith(v)) || (mode == 2 && v.length >= 4 && l.contains(v))) {
+          hit = a;
+          break;
+        }
+      }
+      if (hit != null) break;
+    }
+    if (hit != null) break;
+  }
+  if (hit != null) {
+    var ok = false;
+    try {
+      ok = await _waChannel.invokeMethod<bool>('launch', {'pkg': hit.$1}) == true;
+    } catch (_) {}
+    if (ok) return 'INFO:${hit.$2} açılıyor.';
+  }
+  for (final v in variants) {
+    final url = _webApps[v];
+    if (url != null) {
+      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+      return 'INFO:${trCap(spoken)} telefonunda yüklü değil, internet sitesini açtım.';
+    }
+  }
+  return 'Telefonunda "${trCap(spoken)}" adında bir uygulama bulamadım.';
+}
+
+const _settingsPages = {
+  'wifi': ['android.settings.panel.action.WIFI', 'android.settings.WIFI_SETTINGS'],
+  'bluetooth': ['android.settings.BLUETOOTH_SETTINGS'],
+  'internet': ['android.settings.panel.action.INTERNET_CONNECTIVITY', 'android.settings.WIRELESS_SETTINGS'],
+  'airplane': ['android.settings.AIRPLANE_MODE_SETTINGS'],
+  'display': ['android.settings.DISPLAY_SETTINGS'],
+  'location': ['android.settings.LOCATION_SOURCE_SETTINGS'],
+};
+
 /// Bir eylemi telefonda çalıştırır. Sorun olursa kullanıcıya söylenecek metni döndürür.
+/// "INFO:" ile başlayan metin hata değil, kullanıcıya gösterilecek bilgidir.
 Future<String?> runAction(Store s, Map<String, dynamic> a) async {
   final type = a['type'].toString();
-  const androidOnly = ['alarm', 'timer', 'open_app', 'play_music', 'call_contact'];
+  const androidOnly = [
+    'alarm', 'timer', 'open_app', 'play_music', 'call_contact', 'open_any', 'torch', 'volume', 'battery', 'settings',
+    'send_msg',
+  ];
   if (androidOnly.contains(type) && !Platform.isAndroid) {
     return 'Bu komut sadece Android telefonda çalışır.';
   }
@@ -954,18 +1313,50 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
         final app = a['app'].toString().toLowerCase();
         if (app == 'camera') {
           await const AndroidIntent(action: 'android.media.action.STILL_IMAGE_CAMERA').launch();
+        } else if (app == 'video') {
+          await const AndroidIntent(action: 'android.media.action.VIDEO_CAMERA').launch();
         } else if (app == 'settings') {
           await const AndroidIntent(action: 'android.settings.SETTINGS').launch();
         } else {
           final pkg = _pkgs[app];
-          if (pkg == null) return 'Bu uygulamayı tanımıyorum.';
-          await AndroidIntent(
-            action: 'android.intent.action.MAIN',
-            category: 'android.intent.category.LAUNCHER',
-            package: pkg,
-            flags: const [0x10000000],
-          ).launch();
+          var ok = false;
+          if (pkg != null) {
+            try {
+              ok = await _waChannel.invokeMethod<bool>('launch', {'pkg': pkg}) == true;
+            } catch (_) {}
+          }
+          if (!ok) return await _openAnyApp(_appNames[app] ?? app);
         }
+        return null;
+      case 'open_any':
+        return await _openAnyApp(a['name'].toString());
+      case 'send_msg':
+        return await _sendMsg(a);
+      case 'torch':
+        final on = a['on'] == true;
+        final ok = await _waChannel.invokeMethod<bool>('torch', {'on': on}) == true;
+        return ok ? null : 'Bu telefonda fener bulunamadı.';
+      case 'volume':
+        await _waChannel.invokeMethod('volume', {'dir': a['dir'].toString()});
+        return null;
+      case 'battery':
+        final b = await _waChannel.invokeMethod<Map>('battery');
+        if (b == null) return 'Şarj bilgisine ulaşamadım.';
+        return 'INFO:Şarj yüzde ${b['level']}${b['charging'] == true ? ', şu an şarj oluyor' : ''}.';
+      case 'settings':
+        final page = a['page'].toString();
+        for (final act in _settingsPages[page] ?? const <String>[]) {
+          final i = AndroidIntent(action: act, flags: const [0x10000000]);
+          if (await i.canResolveActivity() == true) {
+            await i.launch();
+            if (page == 'wifi' || page == 'bluetooth' || page == 'internet' || page == 'airplane') {
+              return 'INFO:Ayar ekranını açtım. Android, uygulamaların bunu kendiliğinden açıp kapatmasına izin '
+                  'vermiyor; açılan ekranda bir kez dokunman yeterli.';
+            }
+            return null;
+          }
+        }
+        await const AndroidIntent(action: 'android.settings.SETTINGS', flags: [0x10000000]).launch();
         return null;
     }
     return 'Bu komutu anlayamadım.';
@@ -1462,10 +1853,16 @@ class _ChatPageState extends State<ChatPage> {
     var reply = '';
     var error = false;
     try {
-      final data = parseCommand(text, widget.store, DateTime.now());
+      final data = parseMulti(text, widget.store, DateTime.now());
       reply = data['say'].toString();
+      final infos = <String>[];
       for (final a in data['actions'] as List) {
         final err = await runAction(widget.store, Map<String, dynamic>.from(a as Map));
+        if (err != null && err.startsWith('INFO:')) {
+          infos.add(err.substring(5));
+          reply = infos.join(' ');
+          continue;
+        }
         if (err != null) {
           reply = err;
           error = true;
@@ -1662,10 +2059,16 @@ class _VoicePageState extends State<VoicePage> {
     _set(() => busy = true);
     String say;
     try {
-      final data = parseCommand(cmd, widget.store, DateTime.now());
+      final data = parseMulti(cmd, widget.store, DateTime.now());
       say = (data['say'] ?? '').toString();
+      final infos = <String>[];
       for (final a in (data['actions'] as List? ?? [])) {
         final err = await runAction(widget.store, Map<String, dynamic>.from(a as Map));
+        if (err != null && err.startsWith('INFO:')) {
+          infos.add(err.substring(5));
+          say = infos.join(' ');
+          continue;
+        }
         if (err != null) {
           say = err;
           break;

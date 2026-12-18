@@ -1,7 +1,12 @@
 package com.dijisa.dijisa
 
 import android.app.SearchManager
+import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.os.BatteryManager
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
@@ -31,6 +36,53 @@ class MainActivity : FlutterActivity() {
                             if (i == null) result.success(false) else {
                                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); result.success(true)
                             }
+                            return@setMethodCallHandler
+                        }
+                        // Metni bir uygulamanın "paylaş" ekranına gönderir (Telegram, Instagram, Messenger...).
+                        "share" -> {
+                            val i = Intent(Intent.ACTION_SEND)
+                            i.type = "text/plain"
+                            i.putExtra(Intent.EXTRA_TEXT, call.argument<String>("text") ?: "")
+                            i.setPackage(call.argument<String>("pkg") ?: "")
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (i.resolveActivity(packageManager) == null) result.success(false) else {
+                                startActivity(i); result.success(true)
+                            }
+                            return@setMethodCallHandler
+                        }
+                        // El feneri aç / kapat.
+                        "torch" -> {
+                            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                            val id = cm.cameraIdList.firstOrNull {
+                                cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                            }
+                            if (id == null) result.success(false) else {
+                                cm.setTorchMode(id, call.argument<Boolean>("on") ?: true); result.success(true)
+                            }
+                            return@setMethodCallHandler
+                        }
+                        // Medya sesi: up, down, mute, unmute, max.
+                        "volume" -> {
+                            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                            val s = AudioManager.STREAM_MUSIC
+                            val ui = AudioManager.FLAG_SHOW_UI
+                            when (call.argument<String>("dir")) {
+                                "up" -> { am.adjustStreamVolume(s, AudioManager.ADJUST_UNMUTE, 0); repeat(3) { am.adjustStreamVolume(s, AudioManager.ADJUST_RAISE, ui) } }
+                                "down" -> repeat(3) { am.adjustStreamVolume(s, AudioManager.ADJUST_LOWER, ui) }
+                                "mute" -> am.adjustStreamVolume(s, AudioManager.ADJUST_MUTE, ui)
+                                "unmute" -> am.adjustStreamVolume(s, AudioManager.ADJUST_UNMUTE, ui)
+                                "max" -> am.setStreamVolume(s, am.getStreamMaxVolume(s), ui)
+                            }
+                            result.success(true)
+                            return@setMethodCallHandler
+                        }
+                        // Şarj yüzdesi ve şarj oluyor mu.
+                        "battery" -> {
+                            val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                            result.success(mapOf(
+                                "level" to bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY),
+                                "charging" to bm.isCharging
+                            ))
                             return@setMethodCallHandler
                         }
                         "playSearch" -> {
