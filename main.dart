@@ -6,6 +6,7 @@ import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_contacts/flutter_contacts.dart' as fc;
+import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() => runApp(const DijisaApp());
@@ -528,16 +529,18 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   return r('Bunu anlayamadım. Örneğin "yarın 7 buçuğa alarm kur", "not al ekmek alınacak" ya da "neler yapabilirsin" diyebilirsin.');
 }
 
-// Telefon üreticilerinin "Müzik" uygulamaları önce, sonra yaygın müzik uygulamaları denenir.
-const _musicPkgs = [
+// Telefon üreticilerinin "Müzik" uygulamaları. Biri yüklüyse her zaman o kullanılır.
+// (build.yml'deki <queries> listesinde de bulunmaları gerekir, yoksa Android 11+ onları göstermez.)
+const _oemMusicPkgs = [
   'com.miui.player', // Xiaomi / Redmi / POCO Müzik
   'com.sec.android.app.music', // Samsung Music
   'com.huawei.music', 'com.android.mediacenter', // Huawei Müzik
   'com.heytap.music', 'com.oppo.music', 'com.coloros.music', // OPPO / realme Müzik
   'com.oneplus.music', 'com.android.bbkmusic', // OnePlus / vivo Müzik
   'com.android.music', // Standart Android müzik
-  'com.google.android.apps.youtube.music', 'com.spotify.music',
 ];
+// Telefonun kendi müzik uygulaması yoksa denenecekler.
+const _otherMusicPkgs = ['com.google.android.apps.youtube.music', 'com.spotify.music'];
 
 /// Müzik uygulamasına "bunu ara ve çal" komutu gönderir (Android MEDIA_PLAY_FROM_SEARCH).
 Future<String?> _playMusic(String q, bool playlist) async {
@@ -552,7 +555,29 @@ Future<String?> _playMusic(String q, bool playlist) async {
         arguments: args,
         flags: const [0x10000000],
       );
-  for (final pkg in _musicPkgs) {
+  // 1) Telefonun kendi müzik uygulaması: "bul ve çal" komutunu destekliyorsa onu kullan,
+  //    desteklemiyorsa (Xiaomi Müzik gibi) uygulamayı doğrudan aç.
+  for (final pkg in _oemMusicPkgs) {
+    final i = intent(pkg);
+    if (await i.canResolveActivity() == true) {
+      await i.launch();
+      return null;
+    }
+    final open = AndroidIntent(
+      action: 'android.intent.action.MAIN',
+      category: 'android.intent.category.LAUNCHER',
+      package: pkg,
+      flags: const [0x10000000],
+    );
+    if (await open.canResolveActivity() == true) {
+      await open.launch();
+      return playlist
+          ? 'Müzik uygulamasını açtım. Bu uygulama listeyi kendiliğinden çalmayı desteklemiyor, "$q" listesine dokunman yeterli.'
+          : 'Müzik uygulamasını açtım. Bu uygulama aramayı kendiliğinden yapamıyor, "$q" için arama yapman gerekiyor.';
+    }
+  }
+  // 2) Yoksa YouTube Music / Spotify.
+  for (final pkg in _otherMusicPkgs) {
     final i = intent(pkg);
     if (await i.canResolveActivity() == true) {
       await i.launch();
@@ -624,8 +649,29 @@ Future<String?> _callContact(String name) async {
   final c = _bestContact(contacts, name);
   if (c == null) return 'Rehberinde "$name" adında birini bulamadım.';
   final number = '${c.phones.first.number}'.replaceAll(RegExp(r'[^0-9+]'), '');
+  final direct = await _dial(number);
+  final who = c.displayName ?? name;
+  return direct ? '$who aranıyor.' : '$who için arama ekranını açtım. Doğrudan araması için Telefon iznini vermelisin.';
+}
+
+/// Telefon izni varsa numarayı doğrudan arar, yoksa arama ekranını numarayla açar.
+/// Doğrudan aradıysa true döner.
+Future<bool> _dial(String number) async {
+  if (Platform.isAndroid) {
+    final st = await ph.Permission.phone.request();
+    if (st == ph.PermissionStatus.granted) {
+      try {
+        await AndroidIntent(
+          action: 'android.intent.action.CALL',
+          data: 'tel:$number',
+          flags: const [0x10000000],
+        ).launch();
+        return true;
+      } catch (_) {}
+    }
+  }
   await launchUrl(Uri.parse('tel:$number'));
-  return '${c.displayName ?? name} aranıyor.';
+  return false;
 }
 
 /// Bir eylemi telefonda çalıştırır. Sorun olursa kullanıcıya söylenecek metni döndürür.
@@ -654,8 +700,8 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
         return null;
       case 'call':
         final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
-        await launchUrl(Uri.parse('tel:$n'));
-        return null;
+        final direct = await _dial(n);
+        return direct ? null : 'Arama ekranını açtım. Doğrudan araması için Telefon iznini vermelisin.';
       case 'sms':
         final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
         await launchUrl(Uri.parse('sms:$n?body=${Uri.encodeComponent(a['text'].toString())}'));
