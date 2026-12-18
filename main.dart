@@ -65,11 +65,13 @@ class Msg {
 class Store extends ChangeNotifier {
   List<Task> tasks = [];
   List<Note> notes = [];
+  String musicApp = 'com.miui.player'; // ayarlardan seçilen müzik uygulaması (varsayılan: telefonun Müzik'i)
 
   Future<void> load() async {
     final p = await SharedPreferences.getInstance();
     tasks = (jsonDecode(p.getString('tasks') ?? '[]') as List).map((e) => Task.fromJson(e)).toList();
     notes = (jsonDecode(p.getString('notes') ?? '[]') as List).map((e) => Note.fromJson(e)).toList();
+    musicApp = p.getString('musicapp') ?? 'com.miui.player';
     notifyListeners();
   }
 
@@ -77,6 +79,7 @@ class Store extends ChangeNotifier {
     final p = await SharedPreferences.getInstance();
     await p.setString('tasks', jsonEncode(tasks.map((e) => e.toJson()).toList()));
     await p.setString('notes', jsonEncode(notes.map((e) => e.toJson()).toList()));
+    await p.setString('musicapp', musicApp);
     notifyListeners();
   }
 }
@@ -542,8 +545,25 @@ const _oemMusicPkgs = [
 // Telefonun kendi müzik uygulaması yoksa denenecekler.
 const _otherMusicPkgs = ['com.google.android.apps.youtube.music', 'com.spotify.music'];
 
+// Ayarlardan seçilebilen müzik uygulamaları: (kimlik, ekranda görünen ad).
+const musicAppOptions = [
+  ('com.miui.player', 'Müzik (Xiaomi)'),
+  ('com.google.android.apps.youtube.music', 'YouTube Music'),
+  ('com.spotify.music', 'Spotify'),
+];
+
+Future<bool> _isInstalled(String pkg) async {
+  if (!Platform.isAndroid) return false;
+  final i = AndroidIntent(action: 'android.intent.action.MAIN', category: 'android.intent.category.LAUNCHER', package: pkg);
+  return await i.canResolveActivity() == true;
+}
+
+String musicAppName(String id) =>
+    musicAppOptions.firstWhere((o) => o.$1 == id, orElse: () => (id, 'Müzik uygulaması')).$2;
+
 /// Müzik uygulamasına "bunu ara ve çal" komutu gönderir (Android MEDIA_PLAY_FROM_SEARCH).
-Future<String?> _playMusic(String q, bool playlist) async {
+/// [pref]: ayarlardan seçilen uygulama ('auto', 'youtube' ya da paket adı).
+Future<String?> _playMusic(String q, bool playlist, String pref) async {
   final args = <String, dynamic>{
     'query': q,
     'android.intent.extra.focus': playlist ? 'vnd.android.cursor.item/playlist' : 'vnd.android.cursor.item/*',
@@ -555,13 +575,17 @@ Future<String?> _playMusic(String q, bool playlist) async {
         arguments: args,
         flags: const [0x10000000],
       );
-  // 1) Telefonun kendi müzik uygulaması: "bul ve çal" komutunu destekliyorsa onu kullan,
-  //    desteklemiyorsa (Xiaomi Müzik gibi) uygulamayı doğrudan aç.
-  for (final pkg in _oemMusicPkgs) {
+  Future<void> openYouTube() => launchUrl(
+      Uri.parse('https://www.youtube.com/results?search_query=${Uri.encodeComponent(q)}'),
+      mode: LaunchMode.externalApplication);
+
+  // Uygulama "bul ve çal" komutunu destekliyorsa onunla çalar, desteklemiyorsa sadece açar.
+  // Dönen değer: (uygulama bulundu mu, kullanıcıya söylenecek mesaj).
+  Future<(bool, String?)> tryPkg(String pkg, String name) async {
     final i = intent(pkg);
     if (await i.canResolveActivity() == true) {
       await i.launch();
-      return null;
+      return (true, null);
     }
     final open = AndroidIntent(
       action: 'android.intent.action.MAIN',
@@ -571,12 +595,43 @@ Future<String?> _playMusic(String q, bool playlist) async {
     );
     if (await open.canResolveActivity() == true) {
       await open.launch();
-      return playlist
-          ? 'Müzik uygulamasını açtım. Bu uygulama listeyi kendiliğinden çalmayı desteklemiyor, "$q" listesine dokunman yeterli.'
-          : 'Müzik uygulamasını açtım. Bu uygulama aramayı kendiliğinden yapamıyor, "$q" için arama yapman gerekiyor.';
+      return (
+        true,
+        playlist
+            ? '$name açıldı. Bu uygulama listeyi kendiliğinden çalmayı desteklemiyor, "$q" listesine dokunman yeterli.'
+            : '$name açıldı. Bu uygulama aramayı kendiliğinden yapamıyor, "$q" için arama yapman gerekiyor.'
+      );
     }
+    return (false, null);
   }
-  // 2) Yoksa YouTube Music / Spotify.
+
+  // Ayarlardan belirli bir uygulama seçildiyse sadece onu kullan.
+  if (pref == 'youtube') {
+    await openYouTube();
+    return null;
+  }
+  if (pref != 'auto') {
+    final (ok, msg) = await tryPkg(pref, musicAppName(pref));
+    if (ok) return msg;
+    if (pref == 'com.miui.player') {
+      // Telefonun müzik uygulaması beklenen adla bulunamadı: Android'in müzik uygulaması ekranını aç.
+      try {
+        await const AndroidIntent(
+          action: 'android.intent.action.MAIN',
+          category: 'android.intent.category.APP_MUSIC',
+          flags: [0x10000000],
+        ).launch();
+        return 'Müzik uygulamasını adıyla bulamadım, telefonun müzik uygulamasını açtım. "$q" listesine dokunman yeterli.';
+      } catch (_) {}
+    }
+    return '${musicAppName(pref)} telefonunda bulunamadı. Ayarlardan başka bir müzik uygulaması seçebilirsin.';
+  }
+
+  // Otomatik: önce telefonun kendi müzik uygulaması, sonra YouTube Music / Spotify.
+  for (final pkg in _oemMusicPkgs) {
+    final (ok, msg) = await tryPkg(pkg, 'Müzik uygulaması');
+    if (ok) return msg;
+  }
   for (final pkg in _otherMusicPkgs) {
     final i = intent(pkg);
     if (await i.canResolveActivity() == true) {
@@ -589,9 +644,49 @@ Future<String?> _playMusic(String q, bool playlist) async {
     await any.launch();
     return null;
   }
-  await launchUrl(Uri.parse('https://www.youtube.com/results?search_query=${Uri.encodeComponent(q)}'),
-      mode: LaunchMode.externalApplication);
+  await openYouTube();
   return 'Müzik uygulaması bulamadım, YouTube\'da açıyorum.';
+}
+
+/// Ayarlar: müzik uygulaması seçimi.
+Future<void> showSettings(BuildContext context, Store store) {
+  return showDialog(
+    context: context,
+    builder: (_) => StatefulBuilder(
+      builder: (ctx, setS) => AlertDialog(
+        title: const Text('Müzik uygulaması'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final o in musicAppOptions)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(store.musicApp == o.$1 ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+                  color: Theme.of(ctx).colorScheme.primary),
+              title: Text(o.$2),
+              subtitle: FutureBuilder<bool>(
+                future: _isInstalled(o.$1),
+                builder: (_, snap) => Text(
+                  snap.data == null ? '...' : snap.data! ? 'Yüklü' : 'Bulunamadı',
+                  style: TextStyle(color: snap.data == false ? Theme.of(ctx).colorScheme.error : null),
+                ),
+              ),
+              onTap: () {
+                setS(() => store.musicApp = o.$1);
+                store.save();
+              },
+            ),
+          const SizedBox(height: 8),
+          Text(
+            'Spotify ve YouTube Music çalma listesini kendiliğinden çalar (liste o uygulamada kayıtlı olmalı). '
+            'Xiaomi Müzik sadece açılır, listeye senin dokunman gerekir.',
+            style: Theme.of(ctx).textTheme.bodySmall,
+          ),
+        ]),
+        actions: [
+          FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Tamam')),
+        ],
+      ),
+    ),
+  );
 }
 
 /// "ahmeti" -> ["ahmeti", "ahmet"], "ayşeyi" -> [..., "ayşe"] gibi ek almış isim biçimleri.
@@ -712,7 +807,7 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
         await launchUrl(u, mode: LaunchMode.externalApplication);
         return null;
       case 'play_music':
-        return await _playMusic(a['query'].toString(), a['playlist'] == true);
+        return await _playMusic(a['query'].toString(), a['playlist'] == true, s.musicApp);
       case 'call_contact':
         return await _callContact(a['name'].toString());
       case 'open_app':
@@ -958,6 +1053,11 @@ class TodayPage extends StatelessWidget {
                 Expanded(
                   child: Text('Dijisa  ·  ${longDate(now)}',
                       style: TextStyle(color: cs.onPrimary.withOpacity(0.85), fontSize: 14)),
+                ),
+                IconButton(
+                  tooltip: 'Ayarlar',
+                  onPressed: () => showSettings(context, store),
+                  icon: Icon(Icons.settings_outlined, color: cs.onPrimary),
                 ),
               ]),
               Text(greet,
@@ -1459,6 +1559,11 @@ class _VoicePageState extends State<VoicePage> {
           Icon(Icons.graphic_eq, color: cs.primary),
           const SizedBox(width: 10),
           Expanded(child: Text('Ses', style: Theme.of(context).textTheme.titleLarge)),
+          IconButton(
+            tooltip: 'Ayarlar',
+            onPressed: () => showSettings(context, widget.store),
+            icon: const Icon(Icons.settings_outlined),
+          ),
         ]),
       ),
       Expanded(
