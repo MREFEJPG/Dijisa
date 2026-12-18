@@ -1,4 +1,9 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
+import 'package:android_intent_plus/android_intent.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -152,6 +157,7 @@ class _HomeState extends State<Home> {
     (Icons.task_alt_outlined, Icons.task_alt, 'Görevler'),
     (Icons.sticky_note_2_outlined, Icons.sticky_note_2, 'Notlar'),
     (Icons.auto_awesome_outlined, Icons.auto_awesome, 'Sohbet'),
+    (Icons.mic_none, Icons.mic, 'Ses'),
   ];
 
   Future<void> _add() async {
@@ -239,7 +245,7 @@ class _HomeState extends State<Home> {
 
   @override
   Widget build(BuildContext context) {
-    final pages = [TodayPage(store), TasksPage(store), NotesPage(store), ChatPage(store)];
+    final pages = [TodayPage(store), TasksPage(store), NotesPage(store), ChatPage(store), VoicePage(store)];
     final body = Center(
       child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 780), child: pages[index]),
     );
@@ -745,6 +751,327 @@ class _ChatPageState extends State<ChatPage> {
           IconButton.filled(
             onPressed: busy ? null : () => send(),
             icon: const Icon(Icons.arrow_upward),
+          ),
+        ]),
+      ),
+    ]);
+  }
+}
+
+// ---------- Ses (Jarvis) ----------
+const _pkgs = {
+  'whatsapp': 'com.whatsapp',
+  'youtube': 'com.google.android.youtube',
+  'spotify': 'com.spotify.music',
+  'instagram': 'com.instagram.android',
+  'chrome': 'com.android.chrome',
+  'maps': 'com.google.android.apps.maps',
+  'gmail': 'com.google.android.gm',
+};
+
+class VoicePage extends StatefulWidget {
+  final Store store;
+  const VoicePage(this.store, {super.key});
+  @override
+  State<VoicePage> createState() => _VoicePageState();
+}
+
+class _VoicePageState extends State<VoicePage> {
+  final stt = SpeechToText();
+  final tts = FlutterTts();
+  bool ready = false, listening = false, busy = false, handled = false;
+  String heard = '';
+  final log = <(String, String)>[];
+
+  @override
+  void initState() {
+    super.initState();
+    tts.setLanguage('tr-TR');
+  }
+
+  void _set(VoidCallback f) {
+    if (mounted) setState(f);
+  }
+
+  Future<void> _toggle() async {
+    if (busy) return;
+    if (listening) {
+      await stt.stop();
+      _set(() => listening = false);
+      return;
+    }
+    final s = widget.store;
+    if (s.apiKey.isEmpty) {
+      await showKeyDialog(context, s);
+      if (!mounted || s.apiKey.isEmpty) return;
+    }
+    if (!ready) {
+      ready = await stt.initialize(
+        onStatus: (st) {
+          if (st == 'done' || st == 'notListening') _set(() => listening = false);
+        },
+        onError: (e) => _set(() => listening = false),
+      );
+      if (!ready) {
+        _set(() => log.insert(0, ('Mikrofon', 'Mikrofon izni verilmedi veya konuşma tanıma kullanılamıyor.')));
+        return;
+      }
+    }
+    heard = '';
+    handled = false;
+    await tts.stop();
+    _set(() => listening = true);
+    await stt.listen(
+      localeId: 'tr_TR',
+      onResult: (r) {
+        _set(() => heard = r.recognizedWords);
+        if (r.finalResult && !handled && r.recognizedWords.trim().isNotEmpty) {
+          handled = true;
+          _set(() => listening = false);
+          _process(r.recognizedWords.trim());
+        }
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> _askClaude(String cmd) async {
+    final s = widget.store;
+    final now = DateTime.now();
+    final open = s.tasks.where((t) => !t.done).map((t) => '- ${t.title}').join('\n');
+    final system = '''Sen Dijisa, Türkçe konuşan sesli bir asistansın. Kullanıcının komutunu eyleme çevir.
+Şu an: ${now.toIso8601String()} (${_days[now.weekday - 1]}).
+SADECE geçerli JSON döndür, başka hiçbir şey yazma, markdown kullanma:
+{"say":"sesli söylenecek kısa Türkçe cevap","actions":[...]}
+Eylem türleri:
+{"type":"add_task","title":"...","due":"2026-12-19T09:00:00 ya da null"}
+{"type":"add_note","text":"..."}
+{"type":"alarm","hour":7,"minute":30,"label":"..."}
+{"type":"timer","seconds":300,"label":"..."}
+{"type":"call","number":"05xxxxxxxxx"}
+{"type":"sms","number":"05xxxxxxxxx","text":"..."}
+{"type":"open_app","app":"whatsapp|youtube|spotify|instagram|chrome|maps|gmail|camera|settings"}
+{"type":"open_url","url":"https://..."}
+Kurallar: Müzik için https://www.youtube.com/results?search_query=SORGU, harita için https://www.google.com/maps/search/?api=1&query=SORGU, web araması için https://www.google.com/search?q=SORGU kullan (SORGU URL kodlu olsun). Arama veya SMS için numara verilmediyse actions boş bırak ve say ile numarayı sor. Sohbet ya da soru ise actions boş, say ile kısa cevap ver. say en fazla iki cümle olsun.
+Açık görevler:
+${open.isEmpty ? '(yok)' : open}''';
+    final res = await http
+        .post(
+          Uri.parse('https://api.anthropic.com/v1/messages'),
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': s.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: jsonEncode({
+            'model': 'claude-sonnet-5-5',
+            'max_tokens': 600,
+            'system': system,
+            'messages': [
+              {'role': 'user', 'content': cmd}
+            ],
+          }),
+        )
+        .timeout(const Duration(seconds: 45));
+    final data = jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode != 200) throw data['error']?['message'] ?? 'Hata ${res.statusCode}';
+    final txt = (data['content'] as List).where((b) => b['type'] == 'text').map((b) => b['text']).join('\n');
+    final i = txt.indexOf('{'), j = txt.lastIndexOf('}');
+    if (i < 0 || j < i) return {'say': txt, 'actions': []};
+    return jsonDecode(txt.substring(i, j + 1)) as Map<String, dynamic>;
+  }
+
+  Future<String?> _run(Map<String, dynamic> a) async {
+    final s = widget.store;
+    final type = a['type'].toString();
+    const androidOnly = ['alarm', 'timer', 'open_app'];
+    if (androidOnly.contains(type) && !Platform.isAndroid) {
+      return 'Bu komut sadece Android telefonda çalışır.';
+    }
+    try {
+      switch (type) {
+        case 'add_task':
+          s.tasks.insert(
+              0,
+              Task(a['title'].toString(),
+                  due: a['due'] == null ? null : DateTime.tryParse(a['due'].toString())));
+          await s.save();
+          return null;
+        case 'add_note':
+          s.notes.insert(0, Note(a['text'].toString(), DateTime.now()));
+          await s.save();
+          return null;
+        case 'alarm':
+          await AndroidIntent(action: 'android.intent.action.SET_ALARM', arguments: {
+            'android.intent.extra.alarm.HOUR': (a['hour'] as num).toInt(),
+            'android.intent.extra.alarm.MINUTES': (a['minute'] as num? ?? 0).toInt(),
+            'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
+            'android.intent.extra.alarm.SKIP_UI': true,
+          }).launch();
+          return null;
+        case 'timer':
+          await AndroidIntent(action: 'android.intent.action.SET_TIMER', arguments: {
+            'android.intent.extra.alarm.LENGTH': (a['seconds'] as num).toInt(),
+            'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
+            'android.intent.extra.alarm.SKIP_UI': true,
+          }).launch();
+          return null;
+        case 'call':
+          final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
+          await launchUrl(Uri.parse('tel:$n'));
+          return null;
+        case 'sms':
+          final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
+          await launchUrl(Uri.parse('sms:$n?body=${Uri.encodeComponent(a['text'].toString())}'));
+          return null;
+        case 'open_url':
+          final u = Uri.parse(a['url'].toString());
+          if (u.scheme != 'https') return 'Bu bağlantıyı açamam.';
+          await launchUrl(u, mode: LaunchMode.externalApplication);
+          return null;
+        case 'open_app':
+          final app = a['app'].toString().toLowerCase();
+          if (app == 'camera') {
+            await const AndroidIntent(action: 'android.media.action.STILL_IMAGE_CAMERA').launch();
+          } else if (app == 'settings') {
+            await const AndroidIntent(action: 'android.settings.SETTINGS').launch();
+          } else {
+            final pkg = _pkgs[app];
+            if (pkg == null) return 'Bu uygulamayı tanımıyorum.';
+            await AndroidIntent(
+              action: 'android.intent.action.MAIN',
+              category: 'android.intent.category.LAUNCHER',
+              package: pkg,
+              flags: const [0x10000000],
+            ).launch();
+          }
+          return null;
+      }
+      return 'Bu komutu anlayamadım.';
+    } catch (e) {
+      return 'Komut çalışmadı. Uygulama yüklü değil ya da izin eksik olabilir.';
+    }
+  }
+
+  Future<void> _process(String cmd) async {
+    _set(() => busy = true);
+    String say;
+    try {
+      final data = await _askClaude(cmd);
+      say = (data['say'] ?? '').toString();
+      for (final a in (data['actions'] as List? ?? [])) {
+        final err = await _run(Map<String, dynamic>.from(a));
+        if (err != null) {
+          say = err;
+          break;
+        }
+      }
+    } catch (e) {
+      say = 'Bir sorun oldu: $e';
+    }
+    _set(() {
+      log.insert(0, (cmd, say));
+      busy = false;
+    });
+    await tts.speak(say);
+  }
+
+  @override
+  void dispose() {
+    stt.cancel();
+    tts.stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final status = listening ? 'Dinliyorum...' : busy ? 'Düşünüyorum...' : 'Konuşmak için mikrofona dokun';
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 8, 4),
+        child: Row(children: [
+          Icon(Icons.graphic_eq, color: cs.primary),
+          const SizedBox(width: 10),
+          Expanded(child: Text('Ses', style: Theme.of(context).textTheme.titleLarge)),
+          IconButton(
+            tooltip: 'Claude API anahtarı',
+            onPressed: () => showKeyDialog(context, widget.store),
+            icon: const Icon(Icons.settings_outlined),
+          ),
+        ]),
+      ),
+      Expanded(
+        child: log.isEmpty
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    emptyState(context, Icons.mic, 'Komutunu söyle, ben yapayım.'),
+                    const SizedBox(height: 20),
+                    for (final e in [
+                      'Yarın sabah 7 buçuğa alarm kur',
+                      '10 dakikalık zamanlayıcı başlat',
+                      'Akşam 6 için market görevi ekle',
+                      'YouTube\'da lofi müzik aç',
+                      'En yakın eczaneyi haritada göster',
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3),
+                        child: Text('"$e"', style: TextStyle(color: cs.onSurfaceVariant)),
+                      ),
+                  ]),
+                ),
+              )
+            : ListView.builder(
+                padding: const EdgeInsets.all(16),
+                itemCount: log.length,
+                itemBuilder: (_, i) {
+                  final (cmd, say) = log[i];
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Card(
+                      color: cs.surfaceContainerLow,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(children: [
+                            Icon(Icons.mic, size: 16, color: cs.primary),
+                            const SizedBox(width: 6),
+                            Expanded(child: Text(cmd, style: TextStyle(color: cs.primary, fontWeight: FontWeight.w600))),
+                          ]),
+                          const SizedBox(height: 8),
+                          Text(say, style: const TextStyle(fontSize: 15.5, height: 1.35)),
+                        ]),
+                      ),
+                    ),
+                  );
+                },
+              ),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+        child: Column(children: [
+          if (heard.isNotEmpty && (listening || busy))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(heard, textAlign: TextAlign.center, style: const TextStyle(fontStyle: FontStyle.italic)),
+            ),
+          Text(status, style: TextStyle(color: cs.onSurfaceVariant)),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: 84,
+            height: 84,
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                shape: const CircleBorder(),
+                padding: EdgeInsets.zero,
+                backgroundColor: listening ? cs.error : cs.primary,
+              ),
+              onPressed: busy ? null : _toggle,
+              child: busy
+                  ? SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 3, color: cs.onPrimary))
+                  : Icon(listening ? Icons.stop : Icons.mic, size: 38),
+            ),
           ),
         ]),
       ),
