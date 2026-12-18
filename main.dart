@@ -5,6 +5,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_contacts/flutter_contacts.dart' as fc;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() => runApp(const DijisaApp());
@@ -303,8 +304,10 @@ const _fillers = {'lütfen', 'bana', 'hadi', 'bir', '1', 'şunu', 'şu', 'bi', '
 
 const _helpText = 'Şunları yapabilirim: alarm kurmak ("yarın 7 buçuğa alarm kur"), zamanlayıcı ("10 dakika zamanlayıcı"), '
     'görev eklemek ("akşam 6 için market görevi ekle"), not almak ("not al ekmek alınacak"), '
-    'müzik açmak ("Tarkan çal"), harita ("en yakın eczaneyi haritada göster"), uygulama açmak ("WhatsApp\'ı aç"), '
-    'internette aramak ("Google\'da hava durumu ara"), arama ve SMS (numarayla), saati ve görevlerini söylemek.';
+    'müzik uygulamasında çalmak ("Şah Şehin çalma listesini çal", "Tarkan çal"), YouTube ("YouTube\'da lofi müzik aç"), '
+    'harita ("en yakın eczaneyi haritada göster"), uygulama açmak ("WhatsApp\'ı aç"), '
+    'internette aramak ("Google\'da hava durumu ara"), rehberden aramak ("annemi ara"), SMS (numarayla), '
+    'saati ve görevlerini söylemek.';
 
 Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   Map<String, dynamic> r(String say, [List<Map<String, dynamic>> actions = const []]) =>
@@ -416,7 +419,12 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   if (callWord && !_has(tk, searchHints) && !_has(tk, ['youtube', 'harita'])) {
     final n = _phone(tk);
     if (n == null) {
-      return r('Rehberine erişemiyorum. Numarayı söylersen hemen ararım. İnternette aramak istiyorsan "Google\'da ... ara" de.');
+      const stop = {'ara', 'arar', 'arasana', 'arayın', 'arayalım', 'telefon', 'et', 'eder', 'numarasını', 'numarayı', 'hemen', 'şimdi'};
+      final name = _rest(tk, {...stop, ..._fillers});
+      if (name.isEmpty) return r('Kimi arayayım?');
+      return r('Rehberde arıyorum: $name', [
+        {'type': 'call_contact', 'name': name}
+      ]);
     }
     return r('Arıyorum: $n', [
       {'type': 'call', 'number': n}
@@ -424,15 +432,27 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   }
 
   // --- Müzik ---
-  if (tk.any((w) => {'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat'}.contains(w)) || _has(tk, ['müzik', 'şarkı'])) {
+  if (tk.any((w) => {'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat'}.contains(w)) ||
+      _has(tk, ['müzik', 'şarkı', 'playlist']) ||
+      j.contains('çalma liste')) {
+    final playlist = j.contains('çalma liste') || _has(tk, ['playlist', 'listesini', 'listemi', 'listeyi']);
+    final youtube = _has(tk, ['youtube']);
     const stop = {
-      'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat', 'aç', 'açar', 'açsana', 'youtube', 'youtubeda',
-      'youtubedan', 'spotify', 'spotifyda', 'spotifydan', 'biraz', 'bize',
+      'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat', 'başlat', 'aç', 'açar', 'açsana', 'youtube', 'youtubeda',
+      'youtubedan', 'biraz', 'bize', 'çalma', 'listesi', 'listesini', 'listemi', 'listeyi', 'liste', 'listem',
+      'playlist', 'playlisti', 'müzik', 'müzikte', 'müzikten', 'müziği', 'müzikler', 'uygulaması', 'uygulamasında',
+      'uygulamasından', 'uygulamasını', 'uygulamada', 'uygulamadan', 'adlı', 'isimli', 'benim', 'çalmaya', 'başla',
+      'spotify', 'spotifyda', 'spotifydan',
     };
-    final q = _rest(tk, {...stop, ..._fillers});
+    final q = _rest(tk, {...stop, ..._fillers}).split(' ').map(trCap).join(' ');
     if (q.isEmpty) return r('Ne çalayım?');
-    return r('YouTube\'da açıyorum: $q', [
-      {'type': 'open_url', 'url': 'https://www.youtube.com/results?search_query=${enc(q)}'}
+    if (youtube) {
+      return r('YouTube\'da açıyorum: $q', [
+        {'type': 'open_url', 'url': 'https://www.youtube.com/results?search_query=${enc(q)}'}
+      ]);
+    }
+    return r(playlist ? 'Müzik uygulamasında "$q" çalma listesini çalıyorum.' : 'Müzik uygulamasında çalıyorum: $q', [
+      {'type': 'play_music', 'query': q, 'playlist': playlist}
     ]);
   }
 
@@ -508,10 +528,110 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   return r('Bunu anlayamadım. Örneğin "yarın 7 buçuğa alarm kur", "not al ekmek alınacak" ya da "neler yapabilirsin" diyebilirsin.');
 }
 
+// Telefon üreticilerinin "Müzik" uygulamaları önce, sonra yaygın müzik uygulamaları denenir.
+const _musicPkgs = [
+  'com.miui.player', // Xiaomi / Redmi / POCO Müzik
+  'com.sec.android.app.music', // Samsung Music
+  'com.huawei.music', 'com.android.mediacenter', // Huawei Müzik
+  'com.heytap.music', 'com.oppo.music', 'com.coloros.music', // OPPO / realme Müzik
+  'com.oneplus.music', 'com.android.bbkmusic', // OnePlus / vivo Müzik
+  'com.android.music', // Standart Android müzik
+  'com.google.android.apps.youtube.music', 'com.spotify.music',
+];
+
+/// Müzik uygulamasına "bunu ara ve çal" komutu gönderir (Android MEDIA_PLAY_FROM_SEARCH).
+Future<String?> _playMusic(String q, bool playlist) async {
+  final args = <String, dynamic>{
+    'query': q,
+    'android.intent.extra.focus': playlist ? 'vnd.android.cursor.item/playlist' : 'vnd.android.cursor.item/*',
+    if (playlist) 'android.intent.extra.playlist': q,
+  };
+  AndroidIntent intent([String? pkg]) => AndroidIntent(
+        action: 'android.media.action.MEDIA_PLAY_FROM_SEARCH',
+        package: pkg,
+        arguments: args,
+        flags: const [0x10000000],
+      );
+  for (final pkg in _musicPkgs) {
+    final i = intent(pkg);
+    if (await i.canResolveActivity() == true) {
+      await i.launch();
+      return null;
+    }
+  }
+  final any = intent();
+  if (await any.canResolveActivity() == true) {
+    await any.launch();
+    return null;
+  }
+  await launchUrl(Uri.parse('https://www.youtube.com/results?search_query=${Uri.encodeComponent(q)}'),
+      mode: LaunchMode.externalApplication);
+  return 'Müzik uygulaması bulamadım, YouTube\'da açıyorum.';
+}
+
+/// "ahmeti" -> ["ahmeti", "ahmet"], "ayşeyi" -> [..., "ayşe"] gibi ek almış isim biçimleri.
+List<String> _nameVariants(String w) {
+  final out = {w};
+  for (final suf in ['yı', 'yi', 'yu', 'yü', 'nı', 'ni', 'nu', 'nü', 'ı', 'i', 'u', 'ü']) {
+    if (w.length > suf.length + 2 && w.endsWith(suf)) out.add(w.substring(0, w.length - suf.length));
+  }
+  return out.toList();
+}
+
+fc.Contact? _bestContact(List<fc.Contact> list, String query) {
+  final variants = query.split(' ').where((w) => w.isNotEmpty).map(_nameVariants).toList();
+  if (variants.isEmpty) return null;
+  fc.Contact? best;
+  var bestScore = 0;
+  for (final c in list) {
+    if (c.phones.isEmpty) continue;
+    final dn = trLower(c.displayName ?? '').replaceAll(RegExp("['’]"), '').trim();
+    if (dn.isEmpty) continue;
+    final words = dn.split(RegExp(r'\s+'));
+    var score = 0;
+    for (final vs in variants) {
+      var s = 0;
+      for (final v in vs) {
+        if (words.contains(v)) {
+          if (s < 3) s = 3;
+        } else if (words.any((w) => w.startsWith(v))) {
+          if (s < 2) s = 2;
+        }
+      }
+      if (s == 0) {
+        score = -1;
+        break;
+      }
+      score += s;
+    }
+    if (score < 0) continue;
+    if (variants.length == words.length) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  return best;
+}
+
+/// Rehberde ismi arar, bulursa telefonun arama ekranını o numarayla açar.
+Future<String?> _callContact(String name) async {
+  final st = await fc.FlutterContacts.permissions.request(fc.PermissionType.read);
+  if (st != fc.PermissionStatus.granted) {
+    return 'Rehbere erişim izni verilmedi. Telefon ayarlarından Dijisa için Kişiler iznini açabilirsin.';
+  }
+  final contacts = await fc.FlutterContacts.getAll(properties: {fc.ContactProperty.name, fc.ContactProperty.phone});
+  final c = _bestContact(contacts, name);
+  if (c == null) return 'Rehberinde "$name" adında birini bulamadım.';
+  final number = '${c.phones.first.number}'.replaceAll(RegExp(r'[^0-9+]'), '');
+  await launchUrl(Uri.parse('tel:$number'));
+  return '${c.displayName ?? name} aranıyor.';
+}
+
 /// Bir eylemi telefonda çalıştırır. Sorun olursa kullanıcıya söylenecek metni döndürür.
 Future<String?> runAction(Store s, Map<String, dynamic> a) async {
   final type = a['type'].toString();
-  const androidOnly = ['alarm', 'timer', 'open_app'];
+  const androidOnly = ['alarm', 'timer', 'open_app', 'play_music', 'call_contact'];
   if (androidOnly.contains(type) && !Platform.isAndroid) {
     return 'Bu komut sadece Android telefonda çalışır.';
   }
@@ -545,6 +665,10 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
         if (u.scheme != 'https') return 'Bu bağlantıyı açamam.';
         await launchUrl(u, mode: LaunchMode.externalApplication);
         return null;
+      case 'play_music':
+        return await _playMusic(a['query'].toString(), a['playlist'] == true);
+      case 'call_contact':
+        return await _callContact(a['name'].toString());
       case 'open_app':
         final app = a['app'].toString().toLowerCase();
         if (app == 'camera') {
@@ -1303,7 +1427,8 @@ class _VoicePageState extends State<VoicePage> {
                       'Yarın sabah 7 buçuğa alarm kur',
                       '10 dakikalık zamanlayıcı başlat',
                       'Akşam 6 için market görevi ekle',
-                      'YouTube\'da lofi müzik aç',
+                      'Şah Şehin çalma listesini çal',
+                      'Annemi ara',
                       'En yakın eczaneyi haritada göster',
                     ])
                       Padding(
