@@ -1,8 +1,11 @@
 package com.dijisa.dijisa
 
+import android.app.SearchManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.ContactsContract
+import android.provider.MediaStore
+import java.util.Locale
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,6 +18,44 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dijisa/whatsapp")
             .setMethodCallHandler { call, result ->
+                try {
+                    when (call.method) {
+                        "apps" -> { result.success(launcherApps()); return@setMethodCallHandler }
+                        "findByLabel" -> {
+                            val labels = (call.argument<List<String>>("labels") ?: emptyList()).map { it.lowercase(tr) }
+                            result.success(launcherApps().firstOrNull { (it["label"] ?: "").lowercase(tr).trim() in labels }?.get("pkg"))
+                            return@setMethodCallHandler
+                        }
+                        "launch" -> {
+                            val i = packageManager.getLaunchIntentForPackage(call.argument<String>("pkg") ?: "")
+                            if (i == null) result.success(false) else {
+                                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); result.success(true)
+                            }
+                            return@setMethodCallHandler
+                        }
+                        "playSearch" -> {
+                            val q = call.argument<String>("query") ?: ""
+                            val playlist = call.argument<Boolean>("playlist") ?: false
+                            val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                            i.setPackage(call.argument<String>("pkg") ?: "")
+                            i.putExtra(SearchManager.QUERY, q)
+                            if (playlist) {
+                                i.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/playlist")
+                                i.putExtra("android.intent.extra.playlist", q)
+                            } else {
+                                i.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                            }
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (i.resolveActivity(packageManager) == null) result.success(false) else {
+                                startActivity(i); result.success(true)
+                            }
+                            return@setMethodCallHandler
+                        }
+                    }
+                } catch (e: Exception) {
+                    result.success(null)
+                    return@setMethodCallHandler
+                }
                 if (call.method != "call") {
                     result.notImplemented()
                     return@setMethodCallHandler
@@ -27,6 +68,18 @@ class MainActivity : FlutterActivity() {
                     result.success(false)
                 }
             }
+    }
+
+    private val tr = Locale("tr")
+
+    // Telefondaki, ana ekranda simgesi olan bütün uygulamalar: (ad, paket adı).
+    private fun launcherApps(): List<Map<String, String>> {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return packageManager.queryIntentActivities(i, 0)
+            .map { mapOf("label" to it.loadLabel(packageManager).toString(), "pkg" to it.activityInfo.packageName) }
+            .filter { it["pkg"] != packageName }
+            .distinctBy { it["pkg"] }
+            .sortedBy { (it["label"] ?: "").lowercase(tr) }
     }
 
     private fun whatsappCall(number: String, video: Boolean): Boolean {
