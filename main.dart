@@ -89,20 +89,69 @@ const _months = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz
 const _days = ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi', 'Pazar'];
 String longDate(DateTime d) => '${d.day} ${_months[d.month - 1]}, ${_days[d.weekday - 1]}';
 
+// ---------- Yapay zeka (Google Gemini, ücretsiz katman) ----------
+// Model adını değiştirmek istersen sadece burayı düzenle.
+const geminiModel = 'gemini-3.6-flash';
+
+/// Gemini'ye istek atar ve cevap metnini döndürür.
+/// [history] öğeleri: {'role': 'user' | 'assistant', 'content': '...'}
+Future<String> askAI({
+  required String apiKey,
+  required String system,
+  required List<Map<String, String>> history,
+  int maxTokens = 1024,
+  Duration timeout = const Duration(seconds: 60),
+}) async {
+  final res = await http
+      .post(
+        Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent'),
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: jsonEncode({
+          'system_instruction': {
+            'parts': [
+              {'text': system}
+            ]
+          },
+          'contents': history
+              .map((m) => {
+                    'role': m['role'] == 'assistant' ? 'model' : 'user',
+                    'parts': [
+                      {'text': m['content']}
+                    ],
+                  })
+              .toList(),
+          'generationConfig': {'maxOutputTokens': maxTokens},
+        }),
+      )
+      .timeout(timeout);
+  final data = jsonDecode(utf8.decode(res.bodyBytes));
+  if (res.statusCode == 429) {
+    throw 'Ücretsiz kullanım sınırı doldu, biraz sonra tekrar dene.';
+  }
+  if (res.statusCode != 200) throw data['error']?['message'] ?? 'Hata ${res.statusCode}';
+  final candidates = data['candidates'] as List?;
+  if (candidates == null || candidates.isEmpty) throw 'Boş cevap geldi.';
+  final parts = (candidates.first['content']?['parts'] as List?) ?? [];
+  return parts.map((p) => p['text'] ?? '').join('\n').trim();
+}
+
 Future<void> showKeyDialog(BuildContext context, Store store) {
   final c = TextEditingController(text: store.apiKey);
   return showDialog(
     context: context,
     builder: (ctx) => AlertDialog(
-      title: const Text('Claude API anahtarı'),
+      title: const Text('Gemini API anahtarı'),
       content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         TextField(
           controller: c,
           obscureText: true,
-          decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'sk-ant-...'),
+          decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'AIza...'),
         ),
         const SizedBox(height: 10),
-        Text('Anahtarı console.anthropic.com adresinden alabilirsin. Yalnızca bu cihazda saklanır.',
+        Text('Ücretsiz anahtarı aistudio.google.com adresinden "Get API key" ile alabilirsin. Yalnızca bu cihazda saklanır.',
             style: Theme.of(ctx).textTheme.bodySmall),
       ]),
       actions: [
@@ -341,7 +390,7 @@ class TodayPage extends StatelessWidget {
                       style: TextStyle(color: cs.onPrimary.withOpacity(0.85), fontSize: 14)),
                 ),
                 IconButton(
-                  tooltip: 'Claude API anahtarı',
+                  tooltip: 'Gemini API anahtarı',
                   onPressed: () => showKeyDialog(context, store),
                   icon: Icon(Icons.settings_outlined, color: cs.onPrimary),
                 ),
@@ -569,7 +618,7 @@ class NotesPage extends StatelessWidget {
   }
 }
 
-// ---------- Sohbet (Claude) ----------
+// ---------- Sohbet (Gemini) ----------
 class ChatPage extends StatefulWidget {
   final Store store;
   const ChatPage(this.store, {super.key});
@@ -621,25 +670,7 @@ class _ChatPageState extends State<ChatPage> {
     _down();
     try {
       final history = msgs.where((m) => !m.error).map((m) => {'role': m.role, 'content': m.text}).toList();
-      final res = await http
-          .post(
-            Uri.parse('https://api.anthropic.com/v1/messages'),
-            headers: {
-              'content-type': 'application/json',
-              'x-api-key': s.apiKey,
-              'anthropic-version': '2023-06-01',
-            },
-            body: jsonEncode({
-              'model': 'claude-sonnet-5-5',
-              'max_tokens': 1024,
-              'system': _system(),
-              'messages': history,
-            }),
-          )
-          .timeout(const Duration(seconds: 60));
-      final data = jsonDecode(utf8.decode(res.bodyBytes));
-      if (res.statusCode != 200) throw data['error']?['message'] ?? 'Hata ${res.statusCode}';
-      final reply = (data['content'] as List).where((b) => b['type'] == 'text').map((b) => b['text']).join('\n');
+      final reply = await askAI(apiKey: s.apiKey, system: _system(), history: history);
       _set(() => msgs.add(Msg('assistant', reply)));
     } catch (e) {
       _set(() => msgs.add(Msg('assistant', 'Bir sorun oldu: $e', error: true)));
@@ -665,7 +696,7 @@ class _ChatPageState extends State<ChatPage> {
             icon: const Icon(Icons.refresh),
           ),
           IconButton(
-            tooltip: 'Claude API anahtarı',
+            tooltip: 'Gemini API anahtarı',
             onPressed: () => showKeyDialog(context, widget.store),
             icon: const Icon(Icons.settings_outlined),
           ),
@@ -834,7 +865,7 @@ class _VoicePageState extends State<VoicePage> {
     );
   }
 
-  Future<Map<String, dynamic>> _askClaude(String cmd) async {
+  Future<Map<String, dynamic>> _askAI(String cmd) async {
     final s = widget.store;
     final now = DateTime.now();
     final open = s.tasks.where((t) => !t.done).map((t) => '- ${t.title}').join('\n');
@@ -854,27 +885,15 @@ Eylem türleri:
 Kurallar: Müzik için https://www.youtube.com/results?search_query=SORGU, harita için https://www.google.com/maps/search/?api=1&query=SORGU, web araması için https://www.google.com/search?q=SORGU kullan (SORGU URL kodlu olsun). Arama veya SMS için numara verilmediyse actions boş bırak ve say ile numarayı sor. Sohbet ya da soru ise actions boş, say ile kısa cevap ver. say en fazla iki cümle olsun.
 Açık görevler:
 ${open.isEmpty ? '(yok)' : open}''';
-    final res = await http
-        .post(
-          Uri.parse('https://api.anthropic.com/v1/messages'),
-          headers: {
-            'content-type': 'application/json',
-            'x-api-key': s.apiKey,
-            'anthropic-version': '2023-06-01',
-          },
-          body: jsonEncode({
-            'model': 'claude-sonnet-5-5',
-            'max_tokens': 600,
-            'system': system,
-            'messages': [
-              {'role': 'user', 'content': cmd}
-            ],
-          }),
-        )
-        .timeout(const Duration(seconds: 45));
-    final data = jsonDecode(utf8.decode(res.bodyBytes));
-    if (res.statusCode != 200) throw data['error']?['message'] ?? 'Hata ${res.statusCode}';
-    final txt = (data['content'] as List).where((b) => b['type'] == 'text').map((b) => b['text']).join('\n');
+    final txt = await askAI(
+      apiKey: s.apiKey,
+      system: system,
+      history: [
+        {'role': 'user', 'content': cmd}
+      ],
+      maxTokens: 600,
+      timeout: const Duration(seconds: 45),
+    );
     final i = txt.indexOf('{'), j = txt.lastIndexOf('}');
     if (i < 0 || j < i) return {'say': txt, 'actions': []};
     return jsonDecode(txt.substring(i, j + 1)) as Map<String, dynamic>;
@@ -956,7 +975,7 @@ ${open.isEmpty ? '(yok)' : open}''';
     _set(() => busy = true);
     String say;
     try {
-      final data = await _askClaude(cmd);
+      final data = await _askAI(cmd);
       say = (data['say'] ?? '').toString();
       for (final a in (data['actions'] as List? ?? [])) {
         final err = await _run(Map<String, dynamic>.from(a));
@@ -994,7 +1013,7 @@ ${open.isEmpty ? '(yok)' : open}''';
           const SizedBox(width: 10),
           Expanded(child: Text('Ses', style: Theme.of(context).textTheme.titleLarge)),
           IconButton(
-            tooltip: 'Claude API anahtarı',
+            tooltip: 'Gemini API anahtarı',
             onPressed: () => showKeyDialog(context, widget.store),
             icon: const Icon(Icons.settings_outlined),
           ),
