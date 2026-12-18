@@ -25,9 +25,10 @@ jobs:
           flutter create --org com.dijisa --project-name dijisa --platforms android build_app
           cp main.dart build_app/lib/main.dart
           cd build_app
-          flutter pub add shared_preferences http
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          flutter pub add shared_preferences http speech_to_text flutter_tts url_launcher android_intent_plus
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="com.android.alarm.permission.SET_ALARM"/><queries><intent><action android:name="android.speech.RecognitionService"/></intent><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>\n    <application|' android/app/src/main/AndroidManifest.xml
           sed -i 's|android:label="[^"]*"|android:label="Dijisa"|' android/app/src/main/AndroidManifest.xml
+          sed -i 's/flutter.minSdkVersion/24/' android/app/build.gradle* || true
           flutter build apk --release
 
       - uses: actions/upload-artifact@v4
