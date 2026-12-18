@@ -5,7 +5,6 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() => runApp(const DijisaApp());
@@ -64,13 +63,11 @@ class Msg {
 class Store extends ChangeNotifier {
   List<Task> tasks = [];
   List<Note> notes = [];
-  String apiKey = '';
 
   Future<void> load() async {
     final p = await SharedPreferences.getInstance();
     tasks = (jsonDecode(p.getString('tasks') ?? '[]') as List).map((e) => Task.fromJson(e)).toList();
     notes = (jsonDecode(p.getString('notes') ?? '[]') as List).map((e) => Note.fromJson(e)).toList();
-    apiKey = p.getString('apikey') ?? '';
     notifyListeners();
   }
 
@@ -78,7 +75,6 @@ class Store extends ChangeNotifier {
     final p = await SharedPreferences.getInstance();
     await p.setString('tasks', jsonEncode(tasks.map((e) => e.toJson()).toList()));
     await p.setString('notes', jsonEncode(notes.map((e) => e.toJson()).toList()));
-    await p.setString('apikey', apiKey);
     notifyListeners();
   }
 }
@@ -89,84 +85,488 @@ const _months = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran', 'Temmuz
 const _days = ['Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi', 'Pazar'];
 String longDate(DateTime d) => '${d.day} ${_months[d.month - 1]}, ${_days[d.weekday - 1]}';
 
-// ---------- Yapay zeka (Google Gemini, ücretsiz katman) ----------
-// Model adını değiştirmek istersen sadece burayı düzenle.
-const geminiModel = 'gemini-3.6-flash';
+// ---------- Yerel komut çözücü (internet ve API anahtarı gerekmez) ----------
+// Söylenen ya da yazılan Türkçe cümledeki kalıpları tanır ve eyleme çevirir.
+// Dönen değer: {'say': 'kullanıcıya söylenecek cevap', 'actions': [...]}
 
-/// Gemini'ye istek atar ve cevap metnini döndürür.
-/// [history] öğeleri: {'role': 'user' | 'assistant', 'content': '...'}
-Future<String> askAI({
-  required String apiKey,
-  required String system,
-  required List<Map<String, String>> history,
-  int maxTokens = 1024,
-  Duration timeout = const Duration(seconds: 60),
-}) async {
-  final res = await http
-      .post(
-        Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent'),
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: jsonEncode({
-          'system_instruction': {
-            'parts': [
-              {'text': system}
-            ]
-          },
-          'contents': history
-              .map((m) => {
-                    'role': m['role'] == 'assistant' ? 'model' : 'user',
-                    'parts': [
-                      {'text': m['content']}
-                    ],
-                  })
-              .toList(),
-          'generationConfig': {'maxOutputTokens': maxTokens},
-        }),
-      )
-      .timeout(timeout);
-  final data = jsonDecode(utf8.decode(res.bodyBytes));
-  if (res.statusCode == 429) {
-    throw 'Ücretsiz kullanım sınırı doldu, biraz sonra tekrar dene.';
-  }
-  if (res.statusCode != 200) throw data['error']?['message'] ?? 'Hata ${res.statusCode}';
-  final candidates = data['candidates'] as List?;
-  if (candidates == null || candidates.isEmpty) throw 'Boş cevap geldi.';
-  final parts = (candidates.first['content']?['parts'] as List?) ?? [];
-  return parts.map((p) => p['text'] ?? '').join('\n').trim();
+String trLower(String s) => s.replaceAll('İ', 'i').replaceAll('I', 'ı').toLowerCase();
+
+String trCap(String s) {
+  if (s.isEmpty) return s;
+  final f = s[0] == 'i' ? 'İ' : s[0] == 'ı' ? 'I' : s[0].toUpperCase();
+  return f + s.substring(1);
 }
 
-Future<void> showKeyDialog(BuildContext context, Store store) {
-  final c = TextEditingController(text: store.apiKey);
-  return showDialog(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('Gemini API anahtarı'),
-      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        TextField(
-          controller: c,
-          obscureText: true,
-          decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'AIza...'),
-        ),
-        const SizedBox(height: 10),
-        Text('Ücretsiz anahtarı aistudio.google.com adresinden "Get API key" ile alabilirsin. Yalnızca bu cihazda saklanır.',
-            style: Theme.of(ctx).textTheme.bodySmall),
-      ]),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Kapat')),
-        FilledButton(
-          onPressed: () {
-            store.apiKey = c.text.trim();
-            store.save();
-            Navigator.pop(ctx);
-          },
-          child: const Text('Kaydet'),
-        ),
-      ],
-    ),
-  );
+const _onesW = {
+  'sıfır': 0, 'bir': 1, 'iki': 2, 'üç': 3, 'dört': 4, 'dörd': 4,
+  'beş': 5, 'altı': 6, 'yedi': 7, 'sekiz': 8, 'dokuz': 9,
+};
+const _tensW = {'on': 10, 'yirmi': 20, 'otuz': 30, 'kırk': 40, 'elli': 50};
+const _numSuffixes = ['', 'e', 'a', 'ye', 'ya', 'de', 'da', 'te', 'ta', 'i', 'ı', 'u', 'ü', 'yi', 'yı', 'yu', 'yü'];
+
+(int, String)? _numWord(String tok, Map<String, int> table) {
+  for (final e in table.entries) {
+    if (tok.startsWith(e.key) && _numSuffixes.contains(tok.substring(e.key.length))) {
+      return (e.value, tok.substring(e.key.length));
+    }
+  }
+  return null;
+}
+
+/// Cümleyi küçük harfli kelimelere ayırır, yazıyla söylenen sayıları rakama çevirir
+/// ("yedi buçuk" -> "7 buçuk", "on beşte" -> "15te").
+List<String> _tokens(String text) {
+  var t = trLower(text).replaceAll(RegExp("['’`´]"), '');
+  t = t.replaceAll(RegExp(r'[,!?;:"()]'), ' ').replaceAll(RegExp(r'(?<!\d)\.|\.(?!\d)'), ' ');
+  final raw = t.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  final out = <String>[];
+  for (var i = 0; i < raw.length; i++) {
+    final w = raw[i];
+    final ten = _numWord(w, _tensW);
+    if (ten != null) {
+      if (ten.$2.isEmpty && i + 1 < raw.length) {
+        final one = _numWord(raw[i + 1], _onesW);
+        if (one != null && one.$1 > 0) {
+          out.add('${ten.$1 + one.$1}${one.$2}');
+          i++;
+          continue;
+        }
+      }
+      out.add('${ten.$1}${ten.$2}');
+      continue;
+    }
+    final one = _numWord(w, _onesW);
+    out.add(one != null ? '${one.$1}${one.$2}' : w);
+  }
+  return out;
+}
+
+int? _lead(String tok) {
+  final m = RegExp(r'^(\d+)').firstMatch(tok);
+  return m == null ? null : int.parse(m.group(1)!);
+}
+
+bool _has(List<String> tk, List<String> prefixes) => tk.any((w) => prefixes.any(w.startsWith));
+
+const _notClockUnits = ['dakika', 'dk', 'saniye', 'sn', 'saat', 'gün', 'hafta', 'ay', 'yıl', 'kilo', 'kg', 'tane', 'adet', 'litre', 'lira', 'tl', 'kişi', 'sayfa'];
+
+/// Saat bilgisini bulur: "7 buçuk", "saat 18.30", "akşam 6", "7ye çeyrek kala", "öğlen".
+/// strict=true iken sadece saat olduğu belli olan sayıları kabul eder (görevlerde "3 kitap" saat sanılmasın diye).
+(int, int)? _parseTime(List<String> tk, {bool strict = false}) {
+  final j = tk.join(' ');
+  final ctx = RegExp(r'saat|sabah|akşam|öğle|gece|buçu|çeyrek|geçe|kala').hasMatch(j);
+  int? h, m;
+  final hm = RegExp(r'(?:^|\s)(\d{1,2})[:.](\d{2})').firstMatch(j);
+  if (hm != null) {
+    h = int.parse(hm.group(1)!);
+    m = int.parse(hm.group(2)!);
+  } else {
+    for (var i = 0; i < tk.length; i++) {
+      final n = _lead(tk[i]);
+      if (n == null) continue;
+      final next = i + 1 < tk.length ? tk[i + 1] : '';
+      if (_notClockUnits.any(next.startsWith)) continue;
+      if (next.startsWith('geçe') || next.startsWith('kala')) continue;
+      final prevSaat = i > 0 && tk[i - 1].startsWith('saat');
+      if (strict && !ctx && !prevSaat && !RegExp(r'^\d+(de|da|te|ta|e|a|ye|ya)$').hasMatch(tk[i])) continue;
+      h = n;
+      final nn = _lead(next);
+      final after = i + 2 < tk.length ? tk[i + 2] : '';
+      if (nn != null && nn < 60 && !_notClockUnits.any(after.startsWith)) {
+        if (after.startsWith('kala')) {
+          h = n - 1;
+          m = 60 - nn;
+        } else {
+          m = nn;
+        }
+      }
+      break;
+    }
+  }
+  if (h == null) {
+    if (j.contains('öğle')) {
+      h = 12;
+      m = 0;
+    } else {
+      return null;
+    }
+  }
+  m ??= 0;
+  if (j.contains('buçu')) m = 30;
+  if (j.contains('çeyrek')) {
+    if (j.contains('kala')) {
+      h = h - 1;
+      m = 45;
+    } else {
+      m = 15;
+    }
+  }
+  if (h < 12 && (j.contains('akşam') || j.contains('öğleden sonra') || (j.contains('gece') && h >= 7))) h += 12;
+  if (h < 0) h += 24;
+  if (h > 23 || m > 59) return null;
+  return (h, m);
+}
+
+/// Süre bulur: "10 dakika", "1 buçuk saat", "yarım saat", "2 saat 15 dakika" -> saniye.
+int? _parseDuration(List<String> tk) {
+  var j = tk.join(' ');
+  var sec = 0;
+  int unit(String u) => u.startsWith('saat') ? 3600 : (u.startsWith('dakika') || u == 'dk') ? 60 : 1;
+  j = j.replaceAllMapped(RegExp(r'(\d+)\s*buçuk\s*(saat|dakika)'), (x) {
+    final u = unit(x.group(2)!);
+    sec += int.parse(x.group(1)!) * u + u ~/ 2;
+    return ' ';
+  });
+  j = j.replaceAllMapped(RegExp(r'yarım\s*(saat|dakika)'), (x) {
+    sec += unit(x.group(1)!) ~/ 2;
+    return ' ';
+  });
+  for (final x in RegExp(r'(\d+)\s*(saat|dakika|dk|saniye|sn)').allMatches(j)) {
+    sec += int.parse(x.group(1)!) * unit(x.group(2)!);
+  }
+  return sec > 0 ? sec : null;
+}
+
+String _fmtDur(int sec) {
+  final h = sec ~/ 3600, m = (sec % 3600) ~/ 60, s = sec % 60;
+  return [if (h > 0) '$h saat', if (m > 0) '$m dakika', if (s > 0) '$s saniye'].join(' ');
+}
+
+const _dayNames = ['pazartesi', 'salı', 'çarşamba', 'perşembe', 'cumartesi', 'cuma', 'pazar'];
+const _dayIdx = [1, 2, 3, 4, 6, 5, 7];
+
+DateTime? _parseDay(List<String> tk, DateTime now) {
+  final j = tk.join(' ');
+  final today = DateTime(now.year, now.month, now.day);
+  if (j.contains('yarından sonra') || j.contains('öbür gün')) return today.add(const Duration(days: 2));
+  if (j.contains('yarın')) return today.add(const Duration(days: 1));
+  if (j.contains('bugün') || j.contains('bu akşam') || j.contains('bu sabah')) return today;
+  for (var k = 0; k < _dayNames.length; k++) {
+    if (tk.any((w) => w.startsWith(_dayNames[k]))) {
+      var d = (_dayIdx[k] - now.weekday + 7) % 7;
+      if (d == 0) d = 7;
+      return today.add(Duration(days: d));
+    }
+  }
+  return null;
+}
+
+DateTime? _parseDue(List<String> tk, DateTime now) {
+  final day = _parseDay(tk, now);
+  final t = _parseTime(tk, strict: true);
+  if (day == null && t == null) return null;
+  final d = day ?? DateTime(now.year, now.month, now.day);
+  final (h, m) = t ?? (9, 0);
+  var due = DateTime(d.year, d.month, d.day, h, m);
+  if (day == null && due.isBefore(now)) due = due.add(const Duration(days: 1));
+  return due;
+}
+
+/// Telefon numarası: art arda gelen rakam gruplarını birleştirir ("0532 123 45 67").
+String? _phone(List<String> tk) {
+  var best = '', cur = '';
+  for (final w in tk) {
+    final d = w.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (d.isNotEmpty && RegExp(r'^\+?\d+$').hasMatch(d) && d.length == w.replaceAll(RegExp(r'[-]'), '').length) {
+      cur += d;
+    } else {
+      if (cur.length > best.length) best = cur;
+      cur = '';
+    }
+  }
+  if (cur.length > best.length) best = cur;
+  return best.replaceAll('+', '').length >= 7 ? best : null;
+}
+
+String _rest(List<String> tk, Set<String> stop, {bool dropNumbers = false}) => tk
+    .where((w) => !stop.contains(w))
+    .where((w) => !(dropNumbers && RegExp(r'^\d').hasMatch(w)))
+    .join(' ')
+    .trim();
+
+const _appWords = {
+  'whatsapp': 'whatsapp', 'vatsap': 'whatsapp', 'watsap': 'whatsapp', 'wats': 'whatsapp',
+  'youtube': 'youtube', 'yutup': 'youtube', 'yutub': 'youtube',
+  'spotify': 'spotify', 'spotifay': 'spotify',
+  'instagram': 'instagram', 'insta': 'instagram',
+  'chrome': 'chrome', 'krom': 'chrome', 'tarayıcı': 'chrome',
+  'gmail': 'gmail', 'mail': 'gmail', 'eposta': 'gmail', 'e-posta': 'gmail',
+  'kamera': 'camera', 'ayarlar': 'settings',
+};
+
+const _appNames = {
+  'whatsapp': 'WhatsApp', 'youtube': 'YouTube', 'spotify': 'Spotify', 'instagram': 'Instagram',
+  'chrome': 'Chrome', 'gmail': 'Gmail', 'camera': 'Kamera', 'settings': 'Ayarlar', 'maps': 'Haritalar',
+};
+
+const _fillers = {'lütfen', 'bana', 'hadi', 'bir', '1', 'şunu', 'şu', 'bi', 'acaba', 'misin', 'mısın', 'musun', 'müsün', 'ister', 'mi', 'mı'};
+
+const _helpText = 'Şunları yapabilirim: alarm kurmak ("yarın 7 buçuğa alarm kur"), zamanlayıcı ("10 dakika zamanlayıcı"), '
+    'görev eklemek ("akşam 6 için market görevi ekle"), not almak ("not al ekmek alınacak"), '
+    'müzik açmak ("Tarkan çal"), harita ("en yakın eczaneyi haritada göster"), uygulama açmak ("WhatsApp\'ı aç"), '
+    'internette aramak ("Google\'da hava durumu ara"), arama ve SMS (numarayla), saati ve görevlerini söylemek.';
+
+Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
+  Map<String, dynamic> r(String say, [List<Map<String, dynamic>> actions = const []]) =>
+      {'say': say, 'actions': actions};
+  String enc(String q) => Uri.encodeComponent(q);
+
+  final tk = _tokens(cmd);
+  final j = tk.join(' ');
+  if (tk.isEmpty) return r('Seni duyamadım, tekrar söyler misin?');
+
+  // --- Bilgi soruları ---
+  if (j.contains('saat kaç')) return r('Saat ${two(now.hour)}:${two(now.minute)}.');
+  if (j.contains('ayın kaçı') || j.contains('günlerden ne') || j.contains('tarih ne') || j.contains('bugün ne günü')) {
+    return r('Bugün ${longDate(now)} ${now.year}.');
+  }
+  if (j.contains('neler yapabilirsin') || j.contains('ne yapabilirsin') || tk.first == 'yardım') return r(_helpText);
+
+  final addWords = ['ekle', 'oluştur', 'kaydet', 'yaz', 'koy', 'gir'];
+  final isTaskWord = _has(tk, ['görev', 'yapılacak']);
+  if (isTaskWord && !_has(tk, addWords) && !j.contains('hatırlat')) {
+    final open = s.tasks.where((t) => !t.done).toList();
+    if (open.isEmpty) return r('Açık görevin yok.');
+    final list = open.take(5).map((t) => t.title + (t.due == null ? '' : ' (${fmt(t.due!)})')).join(', ');
+    return r('${open.length} açık görevin var: $list${open.length > 5 ? ' ve diğerleri' : ''}.');
+  }
+  if (_has(tk, ['notlarım', 'notlarımı', 'notları']) && !_has(tk, addWords)) {
+    if (s.notes.isEmpty) return r('Hiç notun yok.');
+    return r('Son notların: ${s.notes.take(3).map((n) => n.text).join(' | ')}');
+  }
+
+  // --- Zamanlayıcı ---
+  if (_has(tk, ['zamanlayıcı', 'sayaç', 'kronometre']) || j.contains('geri sayım')) {
+    final sec = _parseDuration(tk);
+    if (sec == null) return r('Kaç dakikalık zamanlayıcı kurayım?');
+    return r('Zamanlayıcı başladı: ${_fmtDur(sec)}.', [
+      {'type': 'timer', 'seconds': sec, 'label': 'Dijisa'}
+    ]);
+  }
+
+  // --- Alarm ---
+  if (_has(tk, ['alarm', 'uyandır'])) {
+    final t = _parseTime(tk);
+    if (t == null) return r('Alarmı saat kaça kurayım?');
+    final (h, m) = t;
+    return r('Alarm kuruldu: ${two(h)}:${two(m)}.', [
+      {'type': 'alarm', 'hour': h, 'minute': m, 'label': 'Dijisa'}
+    ]);
+  }
+
+  // --- Not ---
+  const notePhrases = ['not olarak kaydet', 'nota ekle', 'not ekle', 'not al', 'not et', 'not yaz', 'not düş', 'notu', 'not'];
+  if (_has(tk, ['not']) && !_has(tk, ['notlar'])) {
+    var text = trLower(cmd);
+    for (final p in notePhrases) {
+      final i = text.indexOf(RegExp('(^|\\s)$p(\\s|\$)'));
+      if (i >= 0) {
+        text = text.replaceFirst(RegExp('(^|\\s)$p(\\s|\$)'), ' ');
+        break;
+      }
+    }
+    text = text
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty && !{'bunu', 'şunu', 'lütfen', 'bir', 'olarak', 'bana', 'şöyle'}.contains(w))
+        .join(' ')
+        .replaceAll(RegExp(r'^[\s,:;.\-]+|[\s,:;\-]+$'), '');
+    if (text.isEmpty) return r('Ne not alayım? Örneğin "not al ekmek alınacak" diyebilirsin.');
+    s.notes.insert(0, Note(trCap(text), now));
+    s.save();
+    return r('Not alındı: ${trCap(text)}');
+  }
+
+  // --- Görev ---
+  if ((isTaskWord && _has(tk, addWords)) || j.contains('hatırlat')) {
+    final due = _parseDue(tk, now);
+    const stop = {
+      'görev', 'görevi', 'görevini', 'görevlere', 'görevlerime', 'görevlerimi', 'yapılacaklar', 'yapılacaklara',
+      'ekle', 'ekler', 'eklesene', 'oluştur', 'kaydet', 'yaz', 'koy', 'gir', 'yeni', 'hatırlat', 'hatırlatır',
+      'hatırlatsana', 'hatırlatma', 'hatırlatıcı', 'için', 'saat', 'saatte', 'yarın', 'yarından', 'sonra', 'bugün',
+      'öbür', 'gün', 'sabah', 'sabahı', 'akşam', 'akşamı', 'öğlen', 'öğle', 'öğleden', 'gece', 'buçuk', 'buçukta',
+      'buçuğa', 'çeyrek', 'geçe', 'kala', 'olarak', 'bu', 'de', 'da', 'ki', 'diye',
+    };
+    final title = tk
+        .where((w) => !stop.contains(w) && !_fillers.contains(w))
+        .where((w) => !RegExp(r'^\d').hasMatch(w))
+        .where((w) => !_dayNames.any(w.startsWith))
+        .join(' ')
+        .trim();
+    if (title.isEmpty) return r('Görevin adı ne olsun?');
+    final task = Task(trCap(title), due: due);
+    s.tasks.insert(0, task);
+    s.save();
+    return r('Görev eklendi: ${task.title}${due == null ? '' : ' (${fmt(due)})'}.');
+  }
+
+  // --- SMS ---
+  if (_has(tk, ['mesaj', 'sms'])) {
+    final n = _phone(tk);
+    if (n == null) return r('Rehberine erişemiyorum. Mesajı kime göndereyim? Numarayı söyle.');
+    const stop = {'mesaj', 'mesajı', 'sms', 'gönder', 'at', 'yaz', 'diye', 'numarasına', 'numaraya', 'de', 'ki', 'şu'};
+    final text = tk.where((w) => !stop.contains(w) && !_fillers.contains(w) && !RegExp(r'^\+?\d+$').hasMatch(w)).join(' ');
+    return r('Mesaj ekranını açıyorum, göndermek için onayla.', [
+      {'type': 'sms', 'number': n, 'text': text}
+    ]);
+  }
+
+  // --- Telefon araması ---
+  const searchHints = ['google', 'internet', 'webde', 'araştır', 'nedir', 'kimdir', 'nasıl', 'fiyat', 'hava'];
+  final callWord = tk.any((w) => {'ara', 'arar', 'arasana', 'arayın', 'arayalım'}.contains(w)) || j.contains('telefon et');
+  if (callWord && !_has(tk, searchHints) && !_has(tk, ['youtube', 'harita'])) {
+    final n = _phone(tk);
+    if (n == null) {
+      return r('Rehberine erişemiyorum. Numarayı söylersen hemen ararım. İnternette aramak istiyorsan "Google\'da ... ara" de.');
+    }
+    return r('Arıyorum: $n', [
+      {'type': 'call', 'number': n}
+    ]);
+  }
+
+  // --- Müzik ---
+  if (tk.any((w) => {'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat'}.contains(w)) || _has(tk, ['müzik', 'şarkı'])) {
+    const stop = {
+      'çal', 'çalsana', 'çalar', 'dinle', 'dinlet', 'oynat', 'aç', 'açar', 'açsana', 'youtube', 'youtubeda',
+      'youtubedan', 'spotify', 'spotifyda', 'spotifydan', 'biraz', 'bize',
+    };
+    final q = _rest(tk, {...stop, ..._fillers});
+    if (q.isEmpty) return r('Ne çalayım?');
+    return r('YouTube\'da açıyorum: $q', [
+      {'type': 'open_url', 'url': 'https://www.youtube.com/results?search_query=${enc(q)}'}
+    ]);
+  }
+
+  // --- Harita ---
+  if (_has(tk, ['harita']) || j.contains('yol tarifi') || j.contains('en yakın') || tk.contains('nerede')) {
+    const stop = {
+      'harita', 'haritada', 'haritadan', 'haritayı', 'haritalar', 'haritaları', 'göster', 'gösterir', 'göstersene',
+      'bul', 'bulur', 'aç', 'açar', 'yol', 'tarifi', 'ver', 'verir', 'nerede', 'konum', 'konumu',
+    };
+    final q = _rest(tk, {...stop, ..._fillers});
+    if (q.isEmpty) {
+      return r('Haritaları açıyorum.', [
+        {'type': 'open_app', 'app': 'maps'}
+      ]);
+    }
+    final url = j.contains('yol tarifi')
+        ? 'https://www.google.com/maps/dir/?api=1&destination=${enc(q)}'
+        : 'https://www.google.com/maps/search/?api=1&query=${enc(q)}';
+    return r('Haritada gösteriyorum: $q', [
+      {'type': 'open_url', 'url': url}
+    ]);
+  }
+
+  // --- Uygulama açma ---
+  String? app;
+  String? appTok;
+  for (final w in tk) {
+    for (final e in _appWords.entries) {
+      if (w.startsWith(e.key)) {
+        app = e.value;
+        appTok = w;
+        break;
+      }
+    }
+    if (app != null) break;
+  }
+  if (app != null) {
+    if (app == 'youtube') {
+      const stop = {'aç', 'açar', 'açsana', 'başlat', 'gir', 'ara', 'araştır', 'bul', 'de', 'da', 'video', 'videosu'};
+      final q = tk.where((w) => w != appTok && !stop.contains(w) && !_fillers.contains(w)).join(' ').trim();
+      if (q.isNotEmpty) {
+        return r('YouTube\'da arıyorum: $q', [
+          {'type': 'open_url', 'url': 'https://www.youtube.com/results?search_query=${enc(q)}'}
+        ]);
+      }
+    }
+    return r('${_appNames[app]} açılıyor.', [
+      {'type': 'open_app', 'app': app}
+    ]);
+  }
+
+  // --- Sohbet kalıpları ---
+  if (_has(tk, ['teşekkür', 'sağol', 'eyvallah']) || j.contains('sağ ol')) return r('Rica ederim!');
+  if (j.contains('nasılsın')) return r('İyiyim, teşekkürler! Sana nasıl yardım edebilirim?');
+  if (_has(tk, ['merhaba', 'selam', 'günaydın']) || tk.first == 'hey' || j.contains('iyi akşamlar')) {
+    final greet = now.hour < 12 ? 'Günaydın' : now.hour < 18 ? 'İyi günler' : 'İyi akşamlar';
+    return r('$greet! Ne yapmamı istersin?');
+  }
+
+  // --- İnternette arama ---
+  if (callWord || _has(tk, searchHints)) {
+    const stop = {
+      'ara', 'arar', 'arasana', 'araştır', 'google', 'googleda', 'googledan', 'internette', 'internetten', 'webde',
+      'bak', 'bakar', 'bul', 'aç',
+    };
+    final q = _rest(tk, {...stop, ..._fillers});
+    if (q.isEmpty) return r('Ne arayayım?');
+    return r('Google\'da arıyorum: $q', [
+      {'type': 'open_url', 'url': 'https://www.google.com/search?q=${enc(q)}'}
+    ]);
+  }
+
+  return r('Bunu anlayamadım. Örneğin "yarın 7 buçuğa alarm kur", "not al ekmek alınacak" ya da "neler yapabilirsin" diyebilirsin.');
+}
+
+/// Bir eylemi telefonda çalıştırır. Sorun olursa kullanıcıya söylenecek metni döndürür.
+Future<String?> runAction(Store s, Map<String, dynamic> a) async {
+  final type = a['type'].toString();
+  const androidOnly = ['alarm', 'timer', 'open_app'];
+  if (androidOnly.contains(type) && !Platform.isAndroid) {
+    return 'Bu komut sadece Android telefonda çalışır.';
+  }
+  try {
+    switch (type) {
+      case 'alarm':
+        await AndroidIntent(action: 'android.intent.action.SET_ALARM', arguments: {
+          'android.intent.extra.alarm.HOUR': (a['hour'] as num).toInt(),
+          'android.intent.extra.alarm.MINUTES': (a['minute'] as num? ?? 0).toInt(),
+          'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
+          'android.intent.extra.alarm.SKIP_UI': true,
+        }).launch();
+        return null;
+      case 'timer':
+        await AndroidIntent(action: 'android.intent.action.SET_TIMER', arguments: {
+          'android.intent.extra.alarm.LENGTH': (a['seconds'] as num).toInt(),
+          'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
+          'android.intent.extra.alarm.SKIP_UI': true,
+        }).launch();
+        return null;
+      case 'call':
+        final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
+        await launchUrl(Uri.parse('tel:$n'));
+        return null;
+      case 'sms':
+        final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
+        await launchUrl(Uri.parse('sms:$n?body=${Uri.encodeComponent(a['text'].toString())}'));
+        return null;
+      case 'open_url':
+        final u = Uri.parse(a['url'].toString());
+        if (u.scheme != 'https') return 'Bu bağlantıyı açamam.';
+        await launchUrl(u, mode: LaunchMode.externalApplication);
+        return null;
+      case 'open_app':
+        final app = a['app'].toString().toLowerCase();
+        if (app == 'camera') {
+          await const AndroidIntent(action: 'android.media.action.STILL_IMAGE_CAMERA').launch();
+        } else if (app == 'settings') {
+          await const AndroidIntent(action: 'android.settings.SETTINGS').launch();
+        } else {
+          final pkg = _pkgs[app];
+          if (pkg == null) return 'Bu uygulamayı tanımıyorum.';
+          await AndroidIntent(
+            action: 'android.intent.action.MAIN',
+            category: 'android.intent.category.LAUNCHER',
+            package: pkg,
+            flags: const [0x10000000],
+          ).launch();
+        }
+        return null;
+    }
+    return 'Bu komutu anlayamadım.';
+  } catch (e) {
+    return 'Komut çalışmadı. Uygulama yüklü değil ya da izin eksik olabilir.';
+  }
 }
 
 Widget emptyState(BuildContext context, IconData icon, String text) {
@@ -388,11 +788,6 @@ class TodayPage extends StatelessWidget {
                 Expanded(
                   child: Text('Dijisa  ·  ${longDate(now)}',
                       style: TextStyle(color: cs.onPrimary.withOpacity(0.85), fontSize: 14)),
-                ),
-                IconButton(
-                  tooltip: 'Gemini API anahtarı',
-                  onPressed: () => showKeyDialog(context, store),
-                  icon: Icon(Icons.settings_outlined, color: cs.onPrimary),
                 ),
               ]),
               Text(greet,
@@ -618,7 +1013,7 @@ class NotesPage extends StatelessWidget {
   }
 }
 
-// ---------- Sohbet (Gemini) ----------
+// ---------- Sohbet (yerel komutlar) ----------
 class ChatPage extends StatefulWidget {
   final Store store;
   const ChatPage(this.store, {super.key});
@@ -645,39 +1040,37 @@ class _ChatPageState extends State<ChatPage> {
     });
   }
 
-  String _system() {
-    final s = widget.store;
-    final open = s.tasks.where((t) => !t.done).map((t) => '- ${t.title}${t.due == null ? '' : ' (${fmt(t.due!)})'}').join('\n');
-    final notes = s.notes.take(10).map((n) => '- ${n.text.length > 200 ? n.text.substring(0, 200) : n.text}').join('\n');
-    return 'Sen Dijisa, kullanıcının kişisel dijital asistanısın. Kısa, net ve samimi Türkçe cevap ver. '
-        'Şu an: ${fmt(DateTime.now())}.\n\nAçık görevler:\n${open.isEmpty ? '(yok)' : open}\n\n'
-        'Son notlar:\n${notes.isEmpty ? '(yok)' : notes}';
-  }
-
   Future<void> send([String? preset]) async {
     final text = (preset ?? ctrl.text).trim();
     if (text.isEmpty || busy) return;
-    final s = widget.store;
-    if (s.apiKey.isEmpty) {
-      await showKeyDialog(context, s);
-      if (!mounted || s.apiKey.isEmpty) return;
-    }
     ctrl.clear();
     _set(() {
       msgs.add(Msg('user', text));
       busy = true;
     });
     _down();
+    var reply = '';
+    var error = false;
     try {
-      final history = msgs.where((m) => !m.error).map((m) => {'role': m.role, 'content': m.text}).toList();
-      final reply = await askAI(apiKey: s.apiKey, system: _system(), history: history);
-      _set(() => msgs.add(Msg('assistant', reply)));
+      final data = parseCommand(text, widget.store, DateTime.now());
+      reply = data['say'].toString();
+      for (final a in data['actions'] as List) {
+        final err = await runAction(widget.store, Map<String, dynamic>.from(a as Map));
+        if (err != null) {
+          reply = err;
+          error = true;
+          break;
+        }
+      }
     } catch (e) {
-      _set(() => msgs.add(Msg('assistant', 'Bir sorun oldu: $e', error: true)));
-    } finally {
-      _set(() => busy = false);
-      _down();
+      reply = 'Bir sorun oldu: $e';
+      error = true;
     }
+    _set(() {
+      msgs.add(Msg('assistant', reply, error: error));
+      busy = false;
+    });
+    _down();
   }
 
   @override
@@ -695,11 +1088,6 @@ class _ChatPageState extends State<ChatPage> {
             onPressed: () => setState(msgs.clear),
             icon: const Icon(Icons.refresh),
           ),
-          IconButton(
-            tooltip: 'Gemini API anahtarı',
-            onPressed: () => showKeyDialog(context, widget.store),
-            icon: const Icon(Icons.settings_outlined),
-          ),
         ]),
       ),
       Expanded(
@@ -708,10 +1096,10 @@ class _ChatPageState extends State<ChatPage> {
                 child: Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(mainAxisSize: MainAxisSize.min, children: [
-                    emptyState(context, Icons.auto_awesome, 'Görev ve notlarını biliyorum. Ne yapalım?'),
+                    emptyState(context, Icons.auto_awesome, 'Komut yaz, internetsiz yapayım.'),
                     const SizedBox(height: 20),
                     Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.center, children: [
-                      for (final s in ['Bugünümü planla', 'Görevlerimi önceliklendir', 'Notlarımı özetle'])
+                      for (final s in ['Görevlerim neler?', 'Saat kaç?', 'Neler yapabilirsin?'])
                         ActionChip(label: Text(s), onPressed: () => send(s)),
                     ]),
                   ]),
@@ -831,11 +1219,6 @@ class _VoicePageState extends State<VoicePage> {
       _set(() => listening = false);
       return;
     }
-    final s = widget.store;
-    if (s.apiKey.isEmpty) {
-      await showKeyDialog(context, s);
-      if (!mounted || s.apiKey.isEmpty) return;
-    }
     if (!ready) {
       ready = await stt.initialize(
         onStatus: (st) {
@@ -865,120 +1248,14 @@ class _VoicePageState extends State<VoicePage> {
     );
   }
 
-  Future<Map<String, dynamic>> _askAI(String cmd) async {
-    final s = widget.store;
-    final now = DateTime.now();
-    final open = s.tasks.where((t) => !t.done).map((t) => '- ${t.title}').join('\n');
-    final system = '''Sen Dijisa, Türkçe konuşan sesli bir asistansın. Kullanıcının komutunu eyleme çevir.
-Şu an: ${now.toIso8601String()} (${_days[now.weekday - 1]}).
-SADECE geçerli JSON döndür, başka hiçbir şey yazma, markdown kullanma:
-{"say":"sesli söylenecek kısa Türkçe cevap","actions":[...]}
-Eylem türleri:
-{"type":"add_task","title":"...","due":"2026-12-19T09:00:00 ya da null"}
-{"type":"add_note","text":"..."}
-{"type":"alarm","hour":7,"minute":30,"label":"..."}
-{"type":"timer","seconds":300,"label":"..."}
-{"type":"call","number":"05xxxxxxxxx"}
-{"type":"sms","number":"05xxxxxxxxx","text":"..."}
-{"type":"open_app","app":"whatsapp|youtube|spotify|instagram|chrome|maps|gmail|camera|settings"}
-{"type":"open_url","url":"https://..."}
-Kurallar: Müzik için https://www.youtube.com/results?search_query=SORGU, harita için https://www.google.com/maps/search/?api=1&query=SORGU, web araması için https://www.google.com/search?q=SORGU kullan (SORGU URL kodlu olsun). Arama veya SMS için numara verilmediyse actions boş bırak ve say ile numarayı sor. Sohbet ya da soru ise actions boş, say ile kısa cevap ver. say en fazla iki cümle olsun.
-Açık görevler:
-${open.isEmpty ? '(yok)' : open}''';
-    final txt = await askAI(
-      apiKey: s.apiKey,
-      system: system,
-      history: [
-        {'role': 'user', 'content': cmd}
-      ],
-      maxTokens: 600,
-      timeout: const Duration(seconds: 45),
-    );
-    final i = txt.indexOf('{'), j = txt.lastIndexOf('}');
-    if (i < 0 || j < i) return {'say': txt, 'actions': []};
-    return jsonDecode(txt.substring(i, j + 1)) as Map<String, dynamic>;
-  }
-
-  Future<String?> _run(Map<String, dynamic> a) async {
-    final s = widget.store;
-    final type = a['type'].toString();
-    const androidOnly = ['alarm', 'timer', 'open_app'];
-    if (androidOnly.contains(type) && !Platform.isAndroid) {
-      return 'Bu komut sadece Android telefonda çalışır.';
-    }
-    try {
-      switch (type) {
-        case 'add_task':
-          s.tasks.insert(
-              0,
-              Task(a['title'].toString(),
-                  due: a['due'] == null ? null : DateTime.tryParse(a['due'].toString())));
-          await s.save();
-          return null;
-        case 'add_note':
-          s.notes.insert(0, Note(a['text'].toString(), DateTime.now()));
-          await s.save();
-          return null;
-        case 'alarm':
-          await AndroidIntent(action: 'android.intent.action.SET_ALARM', arguments: {
-            'android.intent.extra.alarm.HOUR': (a['hour'] as num).toInt(),
-            'android.intent.extra.alarm.MINUTES': (a['minute'] as num? ?? 0).toInt(),
-            'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
-            'android.intent.extra.alarm.SKIP_UI': true,
-          }).launch();
-          return null;
-        case 'timer':
-          await AndroidIntent(action: 'android.intent.action.SET_TIMER', arguments: {
-            'android.intent.extra.alarm.LENGTH': (a['seconds'] as num).toInt(),
-            'android.intent.extra.alarm.MESSAGE': (a['label'] ?? 'Dijisa').toString(),
-            'android.intent.extra.alarm.SKIP_UI': true,
-          }).launch();
-          return null;
-        case 'call':
-          final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
-          await launchUrl(Uri.parse('tel:$n'));
-          return null;
-        case 'sms':
-          final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
-          await launchUrl(Uri.parse('sms:$n?body=${Uri.encodeComponent(a['text'].toString())}'));
-          return null;
-        case 'open_url':
-          final u = Uri.parse(a['url'].toString());
-          if (u.scheme != 'https') return 'Bu bağlantıyı açamam.';
-          await launchUrl(u, mode: LaunchMode.externalApplication);
-          return null;
-        case 'open_app':
-          final app = a['app'].toString().toLowerCase();
-          if (app == 'camera') {
-            await const AndroidIntent(action: 'android.media.action.STILL_IMAGE_CAMERA').launch();
-          } else if (app == 'settings') {
-            await const AndroidIntent(action: 'android.settings.SETTINGS').launch();
-          } else {
-            final pkg = _pkgs[app];
-            if (pkg == null) return 'Bu uygulamayı tanımıyorum.';
-            await AndroidIntent(
-              action: 'android.intent.action.MAIN',
-              category: 'android.intent.category.LAUNCHER',
-              package: pkg,
-              flags: const [0x10000000],
-            ).launch();
-          }
-          return null;
-      }
-      return 'Bu komutu anlayamadım.';
-    } catch (e) {
-      return 'Komut çalışmadı. Uygulama yüklü değil ya da izin eksik olabilir.';
-    }
-  }
-
   Future<void> _process(String cmd) async {
     _set(() => busy = true);
     String say;
     try {
-      final data = await _askAI(cmd);
+      final data = parseCommand(cmd, widget.store, DateTime.now());
       say = (data['say'] ?? '').toString();
       for (final a in (data['actions'] as List? ?? [])) {
-        final err = await _run(Map<String, dynamic>.from(a));
+        final err = await runAction(widget.store, Map<String, dynamic>.from(a as Map));
         if (err != null) {
           say = err;
           break;
@@ -1012,11 +1289,6 @@ ${open.isEmpty ? '(yok)' : open}''';
           Icon(Icons.graphic_eq, color: cs.primary),
           const SizedBox(width: 10),
           Expanded(child: Text('Ses', style: Theme.of(context).textTheme.titleLarge)),
-          IconButton(
-            tooltip: 'Gemini API anahtarı',
-            onPressed: () => showKeyDialog(context, widget.store),
-            icon: const Icon(Icons.settings_outlined),
-          ),
         ]),
       ),
       Expanded(
