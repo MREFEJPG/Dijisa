@@ -5,6 +5,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_contacts/flutter_contacts.dart' as fc;
 import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -310,7 +311,7 @@ const _helpText = 'Şunları yapabilirim: alarm kurmak ("yarın 7 buçuğa alarm
     'görev eklemek ("akşam 6 için market görevi ekle"), not almak ("not al ekmek alınacak"), '
     'müzik uygulamasında çalmak ("Şah Şehin çalma listesini çal", "Tarkan çal"), YouTube ("YouTube\'da lofi müzik aç"), '
     'harita ("en yakın eczaneyi haritada göster"), uygulama açmak ("WhatsApp\'ı aç"), '
-    'internette aramak ("Google\'da hava durumu ara"), rehberden aramak ("annemi ara"), SMS (numarayla), '
+    'internette aramak ("Google\'da hava durumu ara"), rehberden aramak ("annemi ara"), WhatsApp\'tan aramak ("WhatsApp\'tan annemi ara", "WhatsApp\'tan annemi görüntülü ara"), SMS (numarayla), '
     'saati ve görevlerini söylemek.';
 
 Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
@@ -421,17 +422,26 @@ Map<String, dynamic> parseCommand(String cmd, Store s, DateTime now) {
   const searchHints = ['google', 'internet', 'webde', 'araştır', 'nedir', 'kimdir', 'nasıl', 'fiyat', 'hava'];
   final callWord = tk.any((w) => {'ara', 'arar', 'arasana', 'arayın', 'arayalım'}.contains(w)) || j.contains('telefon et');
   if (callWord && !_has(tk, searchHints) && !_has(tk, ['youtube', 'harita'])) {
+    const waWords = ['whatsapp', 'vatsap', 'watsap', 'wats', 'wp'];
+    final wa = _has(tk, waWords);
+    final video = _has(tk, ['görüntülü', 'video']);
     final n = _phone(tk);
     if (n == null) {
-      const stop = {'ara', 'arar', 'arasana', 'arayın', 'arayalım', 'telefon', 'et', 'eder', 'numarasını', 'numarayı', 'hemen', 'şimdi'};
-      final name = _rest(tk, {...stop, ..._fillers});
+      const stop = {
+        'ara', 'arar', 'arasana', 'arayın', 'arayalım', 'telefon', 'et', 'eder', 'numarasını', 'numarayı', 'hemen',
+        'şimdi', 'görüntülü', 'sesli', 'video', 'üzerinden', 'ile', 'den', 'dan', 'tan', 'ten',
+      };
+      final name = tk
+          .where((w) => !stop.contains(w) && !_fillers.contains(w) && !waWords.any(w.startsWith))
+          .join(' ')
+          .trim();
       if (name.isEmpty) return r('Kimi arayayım?');
-      return r('Rehberde arıyorum: $name', [
-        {'type': 'call_contact', 'name': name}
+      return r(wa ? 'WhatsApp için rehberde arıyorum: $name' : 'Rehberde arıyorum: $name', [
+        {'type': 'call_contact', 'name': name, 'whatsapp': wa, 'video': video}
       ]);
     }
-    return r('Arıyorum: $n', [
-      {'type': 'call', 'number': n}
+    return r(wa ? 'WhatsApp\'tan arıyorum: $n' : 'Arıyorum: $n', [
+      {'type': 'call', 'number': n, 'whatsapp': wa, 'video': video}
     ]);
   }
 
@@ -735,7 +745,7 @@ fc.Contact? _bestContact(List<fc.Contact> list, String query) {
 }
 
 /// Rehberde ismi arar, bulursa telefonun arama ekranını o numarayla açar.
-Future<String?> _callContact(String name) async {
+Future<String?> _callContact(String name, {bool whatsapp = false, bool video = false}) async {
   final st = await fc.FlutterContacts.permissions.request(fc.PermissionType.read);
   if (st != fc.PermissionStatus.granted) {
     return 'Rehbere erişim izni verilmedi. Telefon ayarlarından Dijisa için Kişiler iznini açabilirsin.';
@@ -744,9 +754,30 @@ Future<String?> _callContact(String name) async {
   final c = _bestContact(contacts, name);
   if (c == null) return 'Rehberinde "$name" adında birini bulamadım.';
   final number = '${c.phones.first.number}'.replaceAll(RegExp(r'[^0-9+]'), '');
-  final direct = await _dial(number);
   final who = c.displayName ?? name;
+  if (whatsapp) return _waCall(number, video, who);
+  final direct = await _dial(number);
   return direct ? '$who aranıyor.' : '$who için arama ekranını açtım. Doğrudan araması için Telefon iznini vermelisin.';
+}
+
+// Android tarafındaki (MainActivity.kt) WhatsApp arama kodu.
+const _waChannel = MethodChannel('dijisa/whatsapp');
+
+/// WhatsApp'tan sesli/görüntülü arar. Olmazsa WhatsApp'ta o kişinin sohbetini açar.
+Future<String?> _waCall(String number, bool video, String who) async {
+  final kind = video ? 'görüntülü' : 'sesli';
+  try {
+    final ok = await _waChannel.invokeMethod<bool>('call', {'number': number, 'video': video});
+    if (ok == true) return "$who WhatsApp'tan $kind aranıyor.";
+  } catch (_) {}
+  var n = number.replaceAll(RegExp(r'[^0-9]'), '');
+  if (n.startsWith('0')) {
+    n = '90${n.substring(1)}';
+  } else if (n.length == 10) {
+    n = '90$n';
+  }
+  await launchUrl(Uri.parse('https://wa.me/$n'), mode: LaunchMode.externalApplication);
+  return "$who için WhatsApp sohbetini açtım, $kind arama tuşuna basman yeterli.";
 }
 
 /// Telefon izni varsa numarayı doğrudan arar, yoksa arama ekranını numarayla açar.
@@ -795,6 +826,10 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
         return null;
       case 'call':
         final n = a['number'].toString().replaceAll(RegExp(r'[^0-9+]'), '');
+        if (a['whatsapp'] == true) {
+          await fc.FlutterContacts.permissions.request(fc.PermissionType.read);
+          return await _waCall(n, a['video'] == true, n);
+        }
         final direct = await _dial(n);
         return direct ? null : 'Arama ekranını açtım. Doğrudan araması için Telefon iznini vermelisin.';
       case 'sms':
@@ -809,7 +844,8 @@ Future<String?> runAction(Store s, Map<String, dynamic> a) async {
       case 'play_music':
         return await _playMusic(a['query'].toString(), a['playlist'] == true, s.musicApp);
       case 'call_contact':
-        return await _callContact(a['name'].toString());
+        return await _callContact(a['name'].toString(),
+            whatsapp: a['whatsapp'] == true, video: a['video'] == true);
       case 'open_app':
         final app = a['app'].toString().toLowerCase();
         if (app == 'camera') {
