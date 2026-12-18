@@ -24,6 +24,8 @@ jobs:
         run: |
           flutter create --org com.dijisa --project-name dijisa --platforms android build_app
           cp main.dart build_app/lib/main.dart
+          mkdir -p build_app/android/app/src/main/kotlin/com/dijisa/dijisa
+          cp MainActivity.kt build_app/android/app/src/main/kotlin/com/dijisa/dijisa/MainActivity.kt
           cd build_app
           flutter pub add shared_preferences http speech_to_text flutter_tts url_launcher android_intent_plus flutter_contacts permission_handler
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.RECORD_AUDIO"/><uses-permission android:name="com.android.alarm.permission.SET_ALARM"/><uses-permission android:name="android.permission.READ_CONTACTS"/><uses-permission android:name="android.permission.CALL_PHONE"/><queries><intent><action android:name="android.speech.RecognitionService"/></intent><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent><intent><action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH"/></intent><package android:name="com.miui.player"/><package android:name="com.sec.android.app.music"/><package android:name="com.huawei.music"/><package android:name="com.android.mediacenter"/><package android:name="com.heytap.music"/><package android:name="com.oppo.music"/><package android:name="com.coloros.music"/><package android:name="com.oneplus.music"/><package android:name="com.android.bbkmusic"/><package android:name="com.android.music"/><package android:name="com.google.android.apps.youtube.music"/><package android:name="com.spotify.music"/></queries>\n    <application|' android/app/src/main/AndroidManifest.xml
