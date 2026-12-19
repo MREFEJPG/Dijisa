@@ -10,6 +10,7 @@ import android.os.BatteryManager
 import android.net.Uri
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import java.util.Locale
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -35,6 +36,38 @@ class MainActivity : FlutterActivity() {
                             val i = packageManager.getLaunchIntentForPackage(call.argument<String>("pkg") ?: "")
                             if (i == null) result.success(false) else {
                                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); result.success(true)
+                            }
+                            return@setMethodCallHandler
+                        }
+                        // Otomatik gönder/ara servisi açık mı?
+                        "a11y" -> {
+                            val on = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                                ?.contains("$packageName/") == true
+                            result.success(on && DijisaAccessibility.instance != null)
+                            return@setMethodCallHandler
+                        }
+                        "openA11y" -> {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            result.success(true)
+                            return@setMethodCallHandler
+                        }
+                        // Servise bir görev ver: send, voice, video, confirm
+                        "arm" -> {
+                            DijisaAccessibility.arm(call.argument<String>("task") ?: "")
+                            result.success(true)
+                            return@setMethodCallHandler
+                        }
+                        // WhatsApp'ta kişinin sohbetini mesaj yazılı olarak açar.
+                        "waOpen" -> {
+                            val n = call.argument<String>("number") ?: ""
+                            val text = call.argument<String>("text") ?: ""
+                            val u = "https://api.whatsapp.com/send?phone=$n" +
+                                (if (text.isEmpty()) "" else "&text=" + Uri.encode(text))
+                            val i = Intent(Intent.ACTION_VIEW, Uri.parse(u))
+                            i.setPackage("com.whatsapp")
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (i.resolveActivity(packageManager) == null) result.success(false) else {
+                                startActivity(i); result.success(true)
                             }
                             return@setMethodCallHandler
                         }

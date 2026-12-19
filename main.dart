@@ -963,9 +963,10 @@ Future<void> showSettings(BuildContext context, Store store) {
     context: context,
     builder: (_) => StatefulBuilder(
       builder: (ctx, setS) => AlertDialog(
-        title: const Text('Müzik uygulaması'),
+        title: const Text('Ayarlar'),
         content: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Müzik uygulaması', style: Theme.of(ctx).textTheme.titleMedium),
             for (final o in [
               ...musicAppOptions,
               // Listeden seçilmiş başka bir uygulama varsa onu da göster.
@@ -1009,6 +1010,37 @@ Future<void> showSettings(BuildContext context, Store store) {
             Text(
               'Spotify ve YouTube Music çalma listesini kendiliğinden çalar (liste o uygulamada kayıtlı olmalı). '
               'Telefonun Müzik uygulaması sadece açılır, listeye senin dokunman gerekir.',
+              style: Theme.of(ctx).textTheme.bodySmall,
+            ),
+            const Divider(height: 28),
+            Text("WhatsApp'ta otomatik gönder / ara", style: Theme.of(ctx).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            FutureBuilder<bool>(
+              future: _autoOn(),
+              builder: (_, snap) {
+                final on = snap.data == true;
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(on ? Icons.check_circle : Icons.error_outline,
+                      color: on ? Colors.green : Theme.of(ctx).colorScheme.error),
+                  title: Text(snap.data == null ? '...' : on ? 'Açık' : 'Kapalı'),
+                  subtitle: Text(on
+                      ? 'Mesajları ve aramaları senin dokunmana gerek kalmadan yapar.'
+                      : 'Açmak için dokun: Erişilebilirlik > Yüklü uygulamalar > "Dijisa otomatik gönder" > Aç. '
+                          'Sonra buraya dönüp tekrar dokun.'),
+                  onTap: () async {
+                    if (!on) {
+                      try {
+                        await _waChannel.invokeMethod('openA11y');
+                      } catch (_) {}
+                    }
+                    setS(() {});
+                  },
+                );
+              },
+            ),
+            Text(
+              'Bu izin sadece WhatsApp ekranını görür ve yalnızca sen bir komut verdiğinde Gönder / Ara düğmesine basar.',
               style: Theme.of(ctx).textTheme.bodySmall,
             ),
           ]),
@@ -1093,18 +1125,50 @@ const _waChannel = MethodChannel('dijisa/whatsapp');
 /// WhatsApp'tan sesli/görüntülü arar. Olmazsa WhatsApp'ta o kişinin sohbetini açar.
 Future<String?> _waCall(String number, bool video, String who) async {
   final kind = video ? 'görüntülü' : 'sesli';
+  final auto = await _autoOn();
   try {
+    // Bazı WhatsApp sürümleri "Ara?" diye sorar: servis açıksa onu da onaylar.
+    if (auto) await _arm('confirm');
     final ok = await _waChannel.invokeMethod<bool>('call', {'number': number, 'video': video});
     if (ok == true) return "$who WhatsApp'tan $kind aranıyor.";
   } catch (_) {}
+  final n = _waNumber(number);
+  if (auto) await _arm(video ? 'video' : 'voice');
+  var opened = false;
+  try {
+    opened = await _waChannel.invokeMethod<bool>('waOpen', {'number': n, 'text': ''}) == true;
+  } catch (_) {}
+  if (!opened) await launchUrl(Uri.parse('https://wa.me/$n'), mode: LaunchMode.externalApplication);
+  if (auto) return "$who WhatsApp'tan $kind aranıyor.";
+  return "$who için WhatsApp sohbetini açtım, $kind arama tuşuna basman yeterli. "
+      "Kendiliğinden araması için ⚙️ Ayarlar > \"WhatsApp'ta otomatik gönder / ara\"yı aç.";
+}
+
+/// 0532..., 532..., +90532... -> 90532...
+String _waNumber(String number) {
   var n = number.replaceAll(RegExp(r'[^0-9]'), '');
   if (n.startsWith('0')) {
     n = '90${n.substring(1)}';
   } else if (n.length == 10) {
     n = '90$n';
   }
-  await launchUrl(Uri.parse('https://wa.me/$n'), mode: LaunchMode.externalApplication);
-  return "$who için WhatsApp sohbetini açtım, $kind arama tuşuna basman yeterli.";
+  return n;
+}
+
+/// WhatsApp'ta otomatik gönder / ara (erişilebilirlik servisi) açık mı?
+Future<bool> _autoOn() async {
+  if (!Platform.isAndroid) return false;
+  try {
+    return await _waChannel.invokeMethod<bool>('a11y') == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<void> _arm(String task) async {
+  try {
+    await _waChannel.invokeMethod('arm', {'task': task});
+  } catch (_) {}
 }
 
 /// Telefon izni varsa numarayı doğrudan arar, yoksa arama ekranını numarayla açar.
@@ -1162,14 +1226,19 @@ Future<String?> _sendMsg(Map<String, dynamic> a) async {
       await launchUrl(Uri.parse('sms:$number?body=${Uri.encodeComponent(text)}'));
       return 'INFO:$who için SMS hazır: "$text". Göndermek için ➤ tuşuna bas.';
     }
-    var n = number.replaceAll(RegExp(r'[^0-9]'), '');
-    if (n.startsWith('0')) {
-      n = '90${n.substring(1)}';
-    } else if (n.length == 10) {
-      n = '90$n';
+    final n = _waNumber(number);
+    final auto = await _autoOn();
+    if (auto) await _arm('send');
+    var opened = false;
+    try {
+      opened = await _waChannel.invokeMethod<bool>('waOpen', {'number': n, 'text': text}) == true;
+    } catch (_) {}
+    if (!opened) {
+      await launchUrl(Uri.parse('https://wa.me/$n?text=${Uri.encodeComponent(text)}'), mode: LaunchMode.externalApplication);
     }
-    await launchUrl(Uri.parse('https://wa.me/$n?text=${Uri.encodeComponent(text)}'), mode: LaunchMode.externalApplication);
-    return 'INFO:WhatsApp\'ta $who için mesaj hazır: "$text". Göndermek için ➤ tuşuna bas.';
+    if (auto) return 'INFO:WhatsApp\'tan $who kişisine gönderiliyor: "$text".';
+    return 'INFO:WhatsApp\'ta $who için mesaj hazır: "$text". Göndermek için ➤ tuşuna bas. '
+        'Kendiliğinden göndermesi için ⚙️ Ayarlar > "WhatsApp\'ta otomatik gönder / ara"yı aç.';
   }
   if (app == 'email') {
     await launchUrl(Uri.parse('mailto:?body=${Uri.encodeComponent(text)}'));
