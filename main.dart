@@ -334,7 +334,32 @@ const _cmdVerbs = {
   'başlat', 'kıs', 'arttır', 'artır', 'azalt', 'söyle', 'dinle', 'gir', 'al', 'kaç', 'çek', 'söndür', 'yükselt',
 };
 
+// Yarım kalan mesaj: Dijisa "Ne yazayım?" ya da "Kime yazayım?" diye sorduysa bir sonraki cümle cevaptır.
+Map<String, dynamic>? _pendingMsg;
+
 Map<String, dynamic> parseMulti(String cmd, Store s, DateTime now) {
+  final pend = _pendingMsg;
+  if (pend != null) {
+    _pendingMsg = null;
+    final t = cmd.trim();
+    if ({'iptal', 'vazgeç', 'vazgeçtim', 'boşver', 'hayır', 'gerek yok'}.contains(trLower(t))) {
+      return {'say': 'Tamam, iptal ettim.', 'actions': []};
+    }
+    final a = Map<String, dynamic>.from(pend);
+    if (a['need'] == 'text') {
+      a['text'] = trCap(t);
+    } else {
+      a['name'] = _tokens(t).join(' ');
+    }
+    a.remove('need');
+    return {
+      'say': 'Tamam.',
+      'actions': [a]
+    };
+  }
+  // Mesajın içinde "ve" geçebilir ("ekmek ve süt al diye yaz"): mesaj komutlarını bölme.
+  final tk0 = _tokens(cmd);
+  if (tk0.contains('diye') || tk0.any(_msgWords.contains)) return parseCommand(cmd, s, now);
   final parts = cmd
       .split(RegExp(r'\s+(?:ve sonra|sonra da|ardından|ve)\s+', caseSensitive: false))
       .map((p) => p.trim())
@@ -360,7 +385,7 @@ Map<String, dynamic>? _deviceCommand(List<String> tk, String j) {
       };
   final off = _has(tk, ['kapat', 'söndür']);
   final open = _has(tk, ['aç']);
-  if (_has(tk, ['fener', 'flaş'])) {
+  if (tk.any({'fener', 'feneri', 'fenerini', 'feneriyi', 'flaş', 'flaşı', 'flaşını', 'flash', 'flashı'}.contains)) {
     return r(off ? 'Feneri kapatıyorum.' : 'Feneri açıyorum.', {'type': 'torch', 'on': !off});
   }
   if (tk.any({'ses', 'sesi', 'sesini', 'sesleri', 'sessize', 'sessiz'}.contains)) {
@@ -427,7 +452,15 @@ Map<String, dynamic>? _messageCommand(String cmd, List<String> tk) {
   final hasMsgWord = tk.any(_msgWords.contains);
   final hasVerb = tk.any(_msgVerbs.contains);
   final hasDiye = tk.contains('diye');
-  final words = cmd.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  // Ses tanıma bazen eki ayırır: "Ahmet e", "Ali ye" -> "Ahmet'e", "Ali'ye"
+  final words = <String>[];
+  for (final w in cmd.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty)) {
+    if (words.isNotEmpty && {'e', 'a', 'ye', 'ya', 'ne', 'na'}.contains(_noAposW(w))) {
+      words[words.length - 1] = "${words.last}'$w";
+    } else {
+      words.add(w);
+    }
+  }
   final diye = words.indexWhere((w) => _noAposW(w) == 'diye');
   final removed = <int>{};
 
@@ -453,7 +486,8 @@ Map<String, dynamic>? _messageCommand(String cmd, List<String> tk) {
     break;
   }
   if (!(hasMsgWord || (hasVerb && (hasDiye || app != null)))) return null;
-  app ??= ('sms', 'SMS');
+  // Uygulama söylenmediyse WhatsApp kullan ("SMS" ya da "kısa mesaj" denirse SMS).
+  app ??= tk.contains('kısa') ? ('sms', 'SMS') : ('whatsapp', 'WhatsApp');
 
   // Numara söylendiyse
   String? number;
@@ -516,10 +550,15 @@ Map<String, dynamic>? _messageCommand(String cmd, List<String> tk) {
   final text = trCap(idx.map((i) => words[i]).join(' ').replaceAll(RegExp(r'^[\s,:;\-]+|[\s,:;\-]+$'), ''));
 
   Map<String, dynamic> r(String say, [List<Map<String, dynamic>> a = const []]) => {'say': say, 'actions': a};
-  if (text.isEmpty) return r('Ne yazayım? Örneğin "WhatsApp\'tan anneme geliyorum diye yaz" diyebilirsin.');
+  final base = {'type': 'send_msg', 'app': app.$1, 'appName': app.$2, 'name': name, 'number': number, 'text': text};
   final needsRecipient = app.$1 == 'sms' || app.$1 == 'whatsapp';
+  if (text.isEmpty) {
+    _pendingMsg = {...base, 'need': 'text'};
+    return r('${name == null ? '' : '${trCap(name)} için '}ne yazayım?');
+  }
   if (needsRecipient && name == null && number == null) {
-    return r('Kime yazayım? Örneğin "${app.$2} ile anneme $text diye yaz" diyebilirsin.');
+    _pendingMsg = {...base, 'need': 'name'};
+    return r('Kime yazayım?');
   }
   final who = name ?? number ?? '';
   return r('${app.$2} ile ${who.isEmpty ? '' : '${trCap(who)} için '}mesaj hazırlıyorum: "$text"', [
@@ -2082,10 +2121,20 @@ class _VoicePageState extends State<VoicePage> {
   void initState() {
     super.initState();
     tts.setLanguage('tr-TR');
+    tts.awaitSpeakCompletion(true);
   }
 
   void _set(VoidCallback f) {
     if (mounted) setState(f);
+  }
+
+  // Dinleme bitti ama telefon "son sonuç" göndermediyse duyulanı yine de işle.
+  void _finish() {
+    if (handled || busy) return;
+    final t = heard.trim();
+    if (t.isEmpty) return;
+    handled = true;
+    _process(t);
   }
 
   Future<void> _toggle() async {
@@ -2093,12 +2142,17 @@ class _VoicePageState extends State<VoicePage> {
     if (listening) {
       await stt.stop();
       _set(() => listening = false);
+      await Future.delayed(const Duration(milliseconds: 400));
+      _finish();
       return;
     }
     if (!ready) {
       ready = await stt.initialize(
         onStatus: (st) {
-          if (st == 'done' || st == 'notListening') _set(() => listening = false);
+          if (st == 'done' || st == 'notListening') {
+            _set(() => listening = false);
+            if (st == 'done') Future.delayed(const Duration(milliseconds: 700), _finish);
+          }
         },
         onError: (e) => _set(() => listening = false),
       );
@@ -2113,6 +2167,9 @@ class _VoicePageState extends State<VoicePage> {
     _set(() => listening = true);
     await stt.listen(
       localeId: 'tr_TR',
+      // Uzun mesajlarda erken kesmesin: 30 sn'ye kadar dinler, 3 sn susunca biter.
+      listenFor: const Duration(seconds: 30),
+      pauseFor: const Duration(seconds: 3),
       onResult: (r) {
         _set(() => heard = r.recognizedWords);
         if (r.finalResult && !handled && r.recognizedWords.trim().isNotEmpty) {
@@ -2151,6 +2208,8 @@ class _VoicePageState extends State<VoicePage> {
       busy = false;
     });
     await tts.speak(say);
+    // "Ne yazayım?" / "Kime yazayım?" diye sorduysa cevabı dinlemek için mikrofonu kendiliğinden aç.
+    if (_pendingMsg != null && mounted && !listening) await _toggle();
   }
 
   @override
